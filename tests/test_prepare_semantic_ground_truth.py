@@ -79,6 +79,8 @@ def write_pre_promotion_dataset(path):
         "AW2025-009": "The order-detail quantity definition, product inclusion, and expected values require review.",
         "AW2025-011": "The product sales measure, joins, and expected values require review.",
         "AW2025-014": "The month grouping, sales measure, and expected values require review.",
+        "AW2025-006": "The customer-name source, store precedence, and expected values require review.",
+        "AW2025-013": "The NULL subcategory interpretation and expected values require review.",
     }
     for case in data["cases"]:
         if case["case_id"] in prior_notes:
@@ -165,6 +167,41 @@ def second_batch_capture():
     return {
         "capture_schema_version": 1,
         "captured_at_utc": "2026-11-17T10:39:19+00:00",
+        "database": {"database_name": "AdventureWorks2025", "sql_server_version": "17.0.1000.7"},
+        "cases": cases,
+    }
+
+
+def third_batch_capture(rows_by_id=None):
+    rows_by_id = rows_by_id or {
+        "AW2025-006": [
+            [100, None, {"__type__": "decimal", "value": "123.4500"}],
+            [101, "Alex Smith", {"__type__": "decimal", "value": "123.4500"}],
+            [102, "Alex Smith", {"__type__": "decimal", "value": "120.0000"}],
+            [103, "Store A", {"__type__": "decimal", "value": "110.0000"}],
+            [104, "Store B", {"__type__": "decimal", "value": "100.0000"}],
+        ],
+        "AW2025-013": [],
+    }
+    cases = []
+    for case_id, rows in rows_by_id.items():
+        registered = prepare.REFERENCE_CASES_BY_ID[case_id]
+        cases.append({
+            "case_id": case_id,
+            "question": registered["question"],
+            "reference_sql": registered["sql"],
+            "ordering_policy": registered["ordering_policy"],
+            "captured_result": {
+                "columns": registered["expected_columns"],
+                "rows": rows,
+                "row_count": len(rows),
+                "truncated": False,
+                "top_n_complete": None if registered["top_n"] is None else len(rows) >= registered["top_n"],
+            },
+        })
+    return {
+        "capture_schema_version": 1,
+        "captured_at_utc": "2026-11-30T19:00:13+00:00",
         "database": {"database_name": "AdventureWorks2025", "sql_server_version": "17.0.1000.7"},
         "cases": cases,
     }
@@ -410,8 +447,8 @@ def test_aw2025_010_multiple_rows_are_rejected_in_proposal_evidence(tmp_path):
 @pytest.mark.parametrize(
     "case_id",
     [
-        "AW2025-001", "AW2025-007", "AW2025-008", "AW2025-009",
-        "AW2025-010", "AW2025-011", "AW2025-014",
+        "AW2025-001", "AW2025-006", "AW2025-007", "AW2025-008", "AW2025-009",
+        "AW2025-010", "AW2025-011", "AW2025-013", "AW2025-014",
     ],
 )
 def test_selected_verified_nonpilot_case_is_rejected_without_proposal(tmp_path, case_id):
@@ -421,6 +458,10 @@ def test_selected_verified_nonpilot_case_is_rejected_without_proposal(tmp_path, 
     capture_data = additional_capture()
     capture_data["cases"].extend(
         case for case in second_batch_capture()["cases"]
+        if case["case_id"] not in {item["case_id"] for item in capture_data["cases"]}
+    )
+    capture_data["cases"].extend(
+        case for case in third_batch_capture()["cases"]
         if case["case_id"] not in {item["case_id"] for item in capture_data["cases"]}
     )
     capture_data["cases"] = [
@@ -534,4 +575,99 @@ def test_selected_second_batch_cases_prepare_review_only_expectations(tmp_path):
     }
     assert cases["AW2025-014"]["order_sensitive"] is True
     assert json.loads(dataset_path.read_text(encoding="utf-8")) == original
+
+
+@pytest.mark.parametrize(
+    "row_count, expected_success",
+    [(4, False), (5, True), (6, False)],
+)
+def test_aw2025_006_proposal_requires_exactly_five_rows(
+    tmp_path, row_count, expected_success
+):
+    base_rows = third_batch_capture()["cases"][0]["captured_result"]["rows"]
+    rows = (base_rows + [base_rows[-1]])[:row_count]
+    capture_path = tmp_path / "third.json"
+    dataset_path = tmp_path / "semantic_cases.json"
+    output_dir = tmp_path / "output"
+    write_json(capture_path, third_batch_capture({"AW2025-006": rows}))
+    write_pre_promotion_dataset(dataset_path)
+    if expected_success:
+        path = prepare.prepare_proposal(
+            capture_path, dataset_path, output_dir, case_ids=["AW2025-006"]
+        )
+        proposal = json.loads(path.read_text(encoding="utf-8"))
+        case = next(c for c in proposal["dataset"]["cases"] if c["case_id"] == "AW2025-006")
+        assert case["review_status"] == "review_required"
+        assert case["expected_rows"][0][1] is None
+    else:
+        with pytest.raises(prepare.GroundTruthPreparationError, match="AW2025-006"):
+            prepare.prepare_proposal(
+                capture_path, dataset_path, output_dir, case_ids=["AW2025-006"]
+            )
+        assert not output_dir.exists()
+
+
+@pytest.mark.parametrize("rows", [[], [[1, "Widget"]], [[1, "Widget"], [2, "Gadget"]]])
+def test_aw2025_013_proposal_accepts_empty_and_variable_results(tmp_path, rows):
+    capture_path = tmp_path / "third.json"
+    dataset_path = tmp_path / "semantic_cases.json"
+    write_json(capture_path, third_batch_capture({"AW2025-013": rows}))
+    write_pre_promotion_dataset(dataset_path)
+    original = json.loads(dataset_path.read_text(encoding="utf-8"))
+    path = prepare.prepare_proposal(
+        capture_path, dataset_path, tmp_path / "output", case_ids=["AW2025-013"]
+    )
+    proposal = json.loads(path.read_text(encoding="utf-8"))
+    case = next(c for c in proposal["dataset"]["cases"] if c["case_id"] == "AW2025-013")
+    assert case["review_status"] == "review_required"
+    assert case["expected_rows"] == rows
+    assert case["expected_row_count"] == len(rows)
+    assert case["order_sensitive"] is False
+    assert json.loads(dataset_path.read_text(encoding="utf-8")) == original
+
+
+def test_third_batch_proposal_preserves_nullable_names_and_policies(tmp_path):
+    capture_path = tmp_path / "third.json"
+    dataset_path = tmp_path / "semantic_cases.json"
+    write_json(capture_path, third_batch_capture())
+    write_pre_promotion_dataset(dataset_path)
+    original = json.loads(dataset_path.read_text(encoding="utf-8"))
+    path = prepare.prepare_proposal(
+        capture_path,
+        dataset_path,
+        tmp_path / "output",
+        case_ids=["AW2025-006", "AW2025-013"],
+    )
+    cases = {case["case_id"]: case for case in json.loads(path.read_text(encoding="utf-8"))["dataset"]["cases"]}
+    assert cases["AW2025-006"]["expected_rows"][0][1] is None
+    assert cases["AW2025-006"]["expected_rows"][1][1] == "Alex Smith"
+    assert cases["AW2025-006"]["expected_rows"][2][1] == "Alex Smith"
+    assert cases["AW2025-006"]["order_sensitive"] is True
+    assert cases["AW2025-013"]["expected_rows"] == []
+    assert cases["AW2025-013"]["expected_row_count"] == 0
+    assert cases["AW2025-013"]["order_sensitive"] is False
+    assert json.loads(dataset_path.read_text(encoding="utf-8")) == original
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda case: case.update({"question": "wrong"}),
+    lambda case: case.update({"reference_sql": "SELECT 1"}),
+    lambda case: case["captured_result"].update({"columns": ["Wrong"]}),
+    lambda case: case["captured_result"].update({"truncated": True}),
+])
+def test_third_batch_proposal_rejects_invalid_evidence(tmp_path, mutation):
+    capture_data = third_batch_capture()
+    mutation(capture_data["cases"][0])
+    capture_path = tmp_path / "third.json"
+    dataset_path = tmp_path / "semantic_cases.json"
+    write_json(capture_path, capture_data)
+    write_pre_promotion_dataset(dataset_path)
+    with pytest.raises(prepare.GroundTruthPreparationError):
+        prepare.prepare_proposal(
+            capture_path,
+            dataset_path,
+            tmp_path / "output",
+            case_ids=["AW2025-006", "AW2025-013"],
+        )
+    assert not (tmp_path / "output").exists()
 

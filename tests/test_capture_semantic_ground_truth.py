@@ -74,6 +74,14 @@ class FakeCursor:
             self.description = [("TotalSales",)]
             self._current_rows = self.case_results.get("AW2025-010", [])
             return
+        elif "Sales.Store" in sql and "Person.Person" in sql:
+            self.description = [("CustomerID",), ("CustomerName",), ("TotalSales",)]
+            self._current_rows = self.case_results.get("AW2025-006", [])
+            return
+        elif "ProductSubcategoryID IS NULL" in sql:
+            self.description = [("ProductID",), ("Name",)]
+            self._current_rows = self.case_results.get("AW2025-013", [])
+            return
         elif "SUM(soh.TotalDue)" in sql:
             self.description = [("CustomerID",), ("TotalSales",)]
             self._current_rows = self.case_results.get("AW2025-001", [])
@@ -130,11 +138,13 @@ def test_reference_cases_are_exact_and_select_only():
     )
     assert set(capture.REFERENCE_CASES_BY_ID) == {
         "AW2025-001", "AW2025-004", "AW2025-007", "AW2025-008",
-        "AW2025-009", "AW2025-010", "AW2025-011", "AW2025-012", "AW2025-014",
+        "AW2025-006", "AW2025-009", "AW2025-010", "AW2025-011", "AW2025-012",
+        "AW2025-013", "AW2025-014",
     }
     assert [capture.REFERENCE_CASES_BY_ID[case_id]["question"] for case_id in (
         "AW2025-004", "AW2025-012", "AW2025-007", "AW2025-008", "AW2025-001",
-        "AW2025-009", "AW2025-010", "AW2025-011", "AW2025-014"
+        "AW2025-009", "AW2025-010", "AW2025-011", "AW2025-014", "AW2025-006",
+        "AW2025-013"
     )] == [
         "Show the 10 most expensive products by list price.",
         "Show customers with more than 10 sales orders.",
@@ -145,6 +155,8 @@ def test_reference_cases_are_exact_and_select_only():
         "Show total sales for orders placed in 2024.",
         "Show the top 5 products by total sales.",
         "Show total sales by month.",
+        "Show the top 5 customers by total sales, including their names.",
+        "Show products that have no product subcategory.",
     ]
     for case in capture.REFERENCE_CASES:
         assert validate_sql(case["sql"]) == case["sql"].strip()
@@ -172,6 +184,72 @@ def test_explicit_second_batch_selection_is_supported():
     )] == ["AW2025-014", "AW2025-001", "AW2025-011", "AW2025-009"]
 
 
+def test_third_batch_selection_is_supported_individually_and_together():
+    assert [case["case_id"] for case in capture.select_reference_cases(["AW2025-006"])] == [
+        "AW2025-006"
+    ]
+    assert [case["case_id"] for case in capture.select_reference_cases(["AW2025-013"])] == [
+        "AW2025-013"
+    ]
+    assert [case["case_id"] for case in capture.select_reference_cases(
+        ["AW2025-006", "AW2025-013"]
+    )] == ["AW2025-006", "AW2025-013"]
+
+
+def test_third_batch_registry_definitions_are_exact():
+    customer = capture.REFERENCE_CASES_BY_ID["AW2025-006"]
+    product = capture.REFERENCE_CASES_BY_ID["AW2025-013"]
+    assert customer["expected_columns"] == ["CustomerID", "CustomerName", "TotalSales"]
+    assert customer["top_n"] == 5
+    assert customer["expected_row_count"] == 5
+    assert customer["required_sql_invariants"] == [
+        "table:Sales.Customer", "table:Sales.SalesOrderHeader",
+        "table:Sales.Store", "table:Person.Person", "aggregate:SUM", "top:5"
+    ]
+    assert product["expected_columns"] == ["ProductID", "Name"]
+    assert product["top_n"] is None
+    assert product["expected_row_count"] is None
+    assert product["required_sql_invariants"] == ["table:Production.Product"]
+    assert customer["sql"] == """SELECT TOP (5)
+    c.CustomerID,
+    CASE
+        WHEN c.StoreID IS NOT NULL THEN s.Name
+        WHEN p.BusinessEntityID IS NOT NULL THEN
+            CONCAT(p.FirstName, N' ', p.LastName)
+        ELSE NULL
+    END AS CustomerName,
+    SUM(soh.TotalDue) AS TotalSales
+FROM Sales.Customer AS c
+INNER JOIN Sales.SalesOrderHeader AS soh
+    ON soh.CustomerID = c.CustomerID
+LEFT JOIN Sales.Store AS s
+    ON s.BusinessEntityID = c.StoreID
+LEFT JOIN Person.Person AS p
+    ON p.BusinessEntityID = c.PersonID
+GROUP BY
+    c.CustomerID,
+    c.StoreID,
+    s.Name,
+    p.BusinessEntityID,
+    p.FirstName,
+    p.LastName
+ORDER BY
+    TotalSales DESC,
+    c.CustomerID ASC;"""
+    assert product["sql"] == """SELECT
+    p.ProductID,
+    p.Name
+FROM Production.Product AS p
+WHERE p.ProductSubcategoryID IS NULL
+ORDER BY
+    p.ProductID ASC;"""
+    for case in (customer, product):
+        assert case["forbidden_sql_invariants"] == []
+        assert case["numeric_tolerance"] is None
+    assert customer["order_sensitive"] is True
+    assert product["order_sensitive"] is False
+
+
 def test_second_batch_capture_preserves_shapes_decimal_and_large_integer(tmp_path, monkeypatch):
     cursor = FakeCursor(case_results={
         "AW2025-001": [(100, Decimal("123.4500"))] * 10,
@@ -197,6 +275,55 @@ def test_second_batch_capture_preserves_shapes_decimal_and_large_integer(tmp_pat
         "__type__": "decimal", "value": "12.345678"
     }
     assert document["cases"][3]["captured_result"]["row_count"] == 2
+
+
+@pytest.mark.parametrize(
+    "row_count, expected_success",
+    [(4, False), (5, True), (6, False)],
+)
+def test_aw2025_006_capture_requires_exactly_five_rows(
+    tmp_path, monkeypatch, row_count, expected_success
+):
+    row = (100, None, Decimal("123.4500"))
+    cursor = FakeCursor(case_results={"AW2025-006": [row] * row_count})
+    monkeypatch.setenv("SQL_USERNAME", "SSA_ReadOnly")
+    if expected_success:
+        path = capture.capture_ground_truth(
+            tmp_path,
+            connection_factory=lambda: FakeConnection(cursor),
+            configuration_validator=lambda: configuration(),
+            case_ids=["AW2025-006"],
+        )
+        document = json.loads(path.read_text(encoding="utf-8"))
+        assert document["cases"][0]["captured_result"]["rows"][0] == [
+            100, None, {"__type__": "decimal", "value": "123.4500"}
+        ]
+    else:
+        with pytest.raises(capture.GroundTruthCaptureError, match="AW2025-006"):
+            capture.capture_ground_truth(
+                tmp_path,
+                connection_factory=lambda: FakeConnection(cursor),
+                configuration_validator=lambda: configuration(),
+                case_ids=["AW2025-006"],
+            )
+        assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("rows", [[], [(1, "Widget")], [(1, "Widget"), (2, "Gadget")]])
+def test_aw2025_013_capture_accepts_empty_and_variable_results(tmp_path, monkeypatch, rows):
+    cursor = FakeCursor(case_results={"AW2025-013": rows})
+    monkeypatch.setenv("SQL_USERNAME", "SSA_ReadOnly")
+    path = capture.capture_ground_truth(
+        tmp_path,
+        connection_factory=lambda: FakeConnection(cursor),
+        configuration_validator=lambda: configuration(),
+        case_ids=["AW2025-013"],
+    )
+    document = json.loads(path.read_text(encoding="utf-8"))
+    result = document["cases"][0]["captured_result"]
+    assert result["columns"] == ["ProductID", "Name"]
+    assert result["rows"] == [list(row) for row in rows]
+    assert result["top_n_complete"] is None
 
 
 @pytest.mark.parametrize(

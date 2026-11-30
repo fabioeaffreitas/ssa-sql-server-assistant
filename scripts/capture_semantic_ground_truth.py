@@ -284,6 +284,82 @@ ORDER BY
             "and month."
         ),
     },
+    {
+        "case_id": "AW2025-006",
+        "question": "Show the top 5 customers by total sales, including their names.",
+        "sql": """SELECT TOP (5)
+    c.CustomerID,
+    CASE
+        WHEN c.StoreID IS NOT NULL THEN s.Name
+        WHEN p.BusinessEntityID IS NOT NULL THEN
+            CONCAT(p.FirstName, N' ', p.LastName)
+        ELSE NULL
+    END AS CustomerName,
+    SUM(soh.TotalDue) AS TotalSales
+FROM Sales.Customer AS c
+INNER JOIN Sales.SalesOrderHeader AS soh
+    ON soh.CustomerID = c.CustomerID
+LEFT JOIN Sales.Store AS s
+    ON s.BusinessEntityID = c.StoreID
+LEFT JOIN Person.Person AS p
+    ON p.BusinessEntityID = c.PersonID
+GROUP BY
+    c.CustomerID,
+    c.StoreID,
+    s.Name,
+    p.BusinessEntityID,
+    p.FirstName,
+    p.LastName
+ORDER BY
+    TotalSales DESC,
+    c.CustomerID ASC;""",
+        "ordering_policy": "Deterministic ranked reference result; semantic comparison is order-sensitive.",
+        "top_n": 5,
+        "expected_columns": ["CustomerID", "CustomerName", "TotalSales"],
+        "expected_row_count": 5,
+        "required_sql_invariants": [
+            "table:Sales.Customer", "table:Sales.SalesOrderHeader",
+            "table:Sales.Store", "table:Person.Person", "aggregate:SUM", "top:5"
+        ],
+        "forbidden_sql_invariants": [],
+        "order_sensitive": True,
+        "numeric_tolerance": None,
+        "business_definition": (
+            "CustomerID identifies the customer. Total sales means SUM(TotalDue), "
+            "including tax and freight. Include all order statuses and customers "
+            "represented by recorded orders. StoreID takes precedence over PersonID; "
+            "store customers use Store.Name and individual customers use FirstName "
+            "plus a single space plus LastName. Omit middle names, titles and suffixes. "
+            "Return NULL for unresolved names without falling back from an unresolved "
+            "StoreID. Duplicate display names are allowed. Rank by TotalSales descending "
+            "and CustomerID ascending."
+        ),
+    },
+    {
+        "case_id": "AW2025-013",
+        "question": "Show products that have no product subcategory.",
+        "sql": """SELECT
+    p.ProductID,
+    p.Name
+FROM Production.Product AS p
+WHERE p.ProductSubcategoryID IS NULL
+ORDER BY
+    p.ProductID ASC;""",
+        "ordering_policy": "ProductID ascending reference presentation; semantic comparison is order-insensitive.",
+        "top_n": None,
+        "expected_columns": ["ProductID", "Name"],
+        "expected_row_count": None,
+        "required_sql_invariants": ["table:Production.Product"],
+        "forbidden_sql_invariants": [],
+        "order_sensitive": False,
+        "numeric_tolerance": None,
+        "business_definition": (
+            "Include products where ProductSubcategoryID IS NULL. Exclude non-null "
+            "orphan references. Include discontinued and zero-priced products. Return "
+            "ProductID and Name. The reference output is ordered by ProductID ascending, "
+            "but semantic comparison is order-insensitive."
+        ),
+    },
 )
 
 REFERENCE_CASES_BY_ID = {case["case_id"]: case for case in REFERENCE_CASES}
