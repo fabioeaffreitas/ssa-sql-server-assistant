@@ -1,8 +1,9 @@
 """Capture reviewed semantic-evaluation reference results from SQL Server.
 
-This script is intentionally separate from the live assistant evaluation. It
-executes only the two approved, single-statement SELECT queries and writes a
-review artifact; it never calls the assistant, Ollama, or ChromaDB.
+This utility executes explicitly registered, approved, single-statement SELECT
+reference queries and writes review artifacts. Omitting ``--case-id`` selects
+the original two-case pilot; repeating ``--case-id`` permits an explicitly
+selected batch. It never calls the assistant, Ollama, or ChromaDB.
 """
 
 from datetime import date, datetime, timezone
