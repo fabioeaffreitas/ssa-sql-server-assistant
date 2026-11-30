@@ -55,7 +55,7 @@ def result_for(case, max_rows=200, truncated=False):
     )
 
 
-def test_exactly_five_cases_are_verified_and_other_cases_remain_review_required():
+def test_exactly_nine_cases_are_verified_and_other_cases_remain_review_required():
     dataset, cases = load_cases()
 
     assert dataset["schema_version"] == 1
@@ -65,14 +65,22 @@ def test_exactly_five_cases_are_verified_and_other_cases_remain_review_required(
         case_id for case_id in cases if cases[case_id]["review_status"] == "verified"
     }
     assert verified_ids == {
+        "AW2025-001",
         "AW2025-004",
         "AW2025-007",
         "AW2025-008",
         "AW2025-010",
+        "AW2025-009",
+        "AW2025-011",
         "AW2025-012",
+        "AW2025-014",
     }
-    assert len(verified_ids) == 5
-    assert sum(case["review_status"] == "review_required" for case in cases.values()) == 9
+    assert len(verified_ids) == 9
+    assert [
+        case_id for case_id, case in cases.items()
+        if case["review_status"] == "review_required"
+    ] == ["AW2025-002", "AW2025-003", "AW2025-005", "AW2025-006", "AW2025-013"]
+    assert sum(case["review_status"] == "review_required" for case in cases.values()) == 5
     assert sum(case["review_status"] == "excluded" for case in cases.values()) == 0
     assert all(
         case["review_status"] == "review_required"

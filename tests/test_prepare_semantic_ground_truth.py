@@ -72,9 +72,13 @@ def write_dataset(path):
 def write_pre_promotion_dataset(path):
     data = json.loads(DATASET_PATH.read_text(encoding="utf-8"))
     prior_notes = {
+        "AW2025-001": "The sales measure, customer identity, and expected values require business review.",
         "AW2025-007": "The sales measure, territory inclusion rules, and expected values require business review.",
         "AW2025-008": "The date column, year extraction semantics, and expected values require review.",
         "AW2025-010": "The date column, date boundaries, and sales measure require confirmation before scoring.",
+        "AW2025-009": "The order-detail quantity definition, product inclusion, and expected values require review.",
+        "AW2025-011": "The product sales measure, joins, and expected values require review.",
+        "AW2025-014": "The month grouping, sales measure, and expected values require review.",
     }
     for case in data["cases"]:
         if case["case_id"] in prior_notes:
@@ -510,7 +514,7 @@ def test_selected_second_batch_cases_prepare_review_only_expectations(tmp_path):
     capture_path = tmp_path / "second.json"
     dataset_path = tmp_path / "semantic_cases.json"
     write_json(capture_path, second_batch_capture())
-    write_dataset(dataset_path)
+    write_pre_promotion_dataset(dataset_path)
     original = json.loads(dataset_path.read_text(encoding="utf-8"))
 
     output_path = prepare.prepare_proposal(

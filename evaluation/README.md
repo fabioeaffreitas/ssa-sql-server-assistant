@@ -10,7 +10,7 @@ Review statuses are:
 - `verified`: reviewed expected structure and/or results are sufficient for meaningful deterministic scoring.
 - `excluded`: intentionally omitted from semantic scoring with a documented reason.
 
-The dataset contains five verified cases: `AW2025-004`, `AW2025-007`, `AW2025-008`, `AW2025-010`, and `AW2025-012`. The original reviewed pilot cases are `AW2025-004` and `AW2025-012`; the three additional reviewed cases are `AW2025-007`, `AW2025-008`, and `AW2025-010`. The remaining nine cases are still `review_required`, and no cases are excluded.
+The dataset contains nine verified cases: `AW2025-001`, `AW2025-004`, `AW2025-007`, `AW2025-008`, `AW2025-009`, `AW2025-010`, `AW2025-011`, `AW2025-012`, and `AW2025-014`. The original reviewed pilot cases are `AW2025-004` and `AW2025-012`; the first additional reviewed batch is `AW2025-007`, `AW2025-008`, and `AW2025-010`; and the second additional reviewed batch is `AW2025-001`, `AW2025-009`, `AW2025-011`, and `AW2025-014`. The remaining five cases are still `review_required`, no cases are excluded, and verified ground truth covers 9/14 cases (approximately 64.3%).
 
 `null` means the expected value is unknown and must not be interpreted as an expected empty result. An empty array is reserved for a reviewed criterion that is intentionally empty, such as no required invariants; it is not a substitute for unknown expected columns or rows.
 
@@ -24,7 +24,9 @@ The live evaluation CSV appends `case_id`, `review_status`, `pipeline_success`, 
 
 The verified pilot expectations come from the reviewed capture taken at `2026-11-17T10:39:19.497643+00:00` against `AdventureWorks2025` on SQL Server `17.0.1000.7`. `AW2025-004` expects ten products ordered by descending `ListPrice` with ascending `ProductID` tie-breaking, including zero-priced and discontinued products. Its money values use explicit tagged Decimal values for exact comparison.
 
-The three additional reviewed expectations come from the controlled capture taken at `2026-11-26T18:59:39.670613+00:00` against `AdventureWorks2025` on SQL Server `17.0.1000.7`. `AW2025-007` covers total territory sales, `AW2025-008` covers order counts by calendar year, and `AW2025-010` covers 2024 total sales. Their captured monetary values use explicit tagged Decimal values for exact comparison.
+The first additional reviewed expectations come from the controlled capture taken at `2026-11-26T18:59:39.670613+00:00` against `AdventureWorks2025` on SQL Server `17.0.1000.7`. `AW2025-007` covers total territory sales, `AW2025-008` covers order counts by calendar year, and `AW2025-010` covers 2024 total sales. Their captured monetary values use explicit tagged Decimal values for exact comparison.
+
+The second additional reviewed expectations come from the controlled capture taken at `2026-11-30T19:00:13.207515+00:00` against `AdventureWorks2025` on SQL Server `17.0.1000.7`. `AW2025-001` covers the top 10 customers by total sales, `AW2025-009` covers the top 10 products by total quantity, `AW2025-011` covers the top 5 products by line-total sales, and `AW2025-014` covers total sales by calendar year and month. All four captured results fit within the active 100-row assistant result limit. Their captured monetary values use explicit tagged Decimal values for exact comparison.
 
 `AW2025-012` expects 109 customers identified by `Sales.Customer.CustomerID`, using `SalesOrderHeader.SalesOrderID` counts strictly greater than 10. Its comparison is order-insensitive and uses exact integer counts. The assistant currently limits results to 100 rows, so a truncated live response for this case is `not_evaluated`, never a semantic pass.
 
@@ -47,7 +49,7 @@ For a lower-cost targeted run, select one or more stable case IDs:
 
 The runner validates the complete 14-case dataset before making any assistant request. Selected cases are executed in canonical dataset order, regardless of command-line order. Invalid, duplicate, empty, or unknown IDs fail before evaluation begins.
 
-Targeted summaries report only the selected cases and identify the run as targeted; they must not be interpreted as full-suite accuracy. `AW2025-004` was the first eligible live semantic pilot. `AW2025-012` has 109 reviewed expected rows, while the active assistant result limit is 100, so truncated responses remain `not_evaluated` until an evaluation-only row-limit mechanism is available.
+Targeted summaries report only the selected cases and identify the run as targeted; they must not be interpreted as full-suite accuracy. `AW2025-004` was the first eligible live semantic pilot. The four second-batch cases fit within the active 100-row assistant result limit. `AW2025-012` has 109 reviewed expected rows, while that limit is 100, so truncated responses remain `not_evaluated` until an evaluation-only row-limit mechanism is available.
 
 ## SQL structural invariants
 

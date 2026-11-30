@@ -1,6 +1,9 @@
 import json
 import math
 import re
+from decimal import Decimal
+import hashlib
+import json
 from pathlib import Path
 
 from scripts.run_live_sql_eval import EVALUATION_CASES
@@ -111,21 +114,27 @@ def test_no_secrets_connection_strings_or_generated_sql_are_present():
     assert not any(pattern in raw for pattern in forbidden_patterns)
 
 
-def test_dataset_contains_exactly_the_five_approved_verified_cases():
+def test_dataset_contains_exactly_the_nine_approved_verified_cases():
     cases = load_dataset()["cases"]
 
     verified_ids = [case["case_id"] for case in cases if case["review_status"] == "verified"]
     assert verified_ids == [
+        "AW2025-001",
         "AW2025-004",
         "AW2025-007",
         "AW2025-008",
+        "AW2025-009",
         "AW2025-010",
+        "AW2025-011",
         "AW2025-012",
+        "AW2025-014",
     ]
     assert len(cases) == 14
     assert len(set(case["case_id"] for case in cases)) == 14
-    assert len(verified_ids) == 5
-    assert sum(case["review_status"] == "review_required" for case in cases) == 9
+    assert len(verified_ids) == 9
+    review_ids = [case["case_id"] for case in cases if case["review_status"] == "review_required"]
+    assert review_ids == ["AW2025-002", "AW2025-003", "AW2025-005", "AW2025-006", "AW2025-013"]
+    assert sum(case["review_status"] == "review_required" for case in cases) == 5
     assert sum(case["review_status"] == "excluded" for case in cases) == 0
     assert all(
         case["review_status"] == "review_required"
@@ -160,6 +169,81 @@ def test_first_batch_expectations_are_exact_and_order_insensitive():
         assert cases[case_id]["forbidden_sql_invariants"] == []
         assert cases[case_id]["order_sensitive"] is False
         assert cases[case_id]["numeric_tolerance"] is None
+
+
+def test_second_batch_expectations_are_exact_and_order_sensitive():
+    cases = {case["case_id"]: case for case in load_dataset()["cases"]}
+    assert cases["AW2025-001"]["expected_columns"] == ["CustomerID", "TotalSales"]
+    assert cases["AW2025-001"]["expected_row_count"] == 10
+    assert cases["AW2025-001"]["required_sql_invariants"] == [
+        "table:Sales.SalesOrderHeader", "aggregate:SUM", "top:10"
+    ]
+    assert cases["AW2025-001"]["expected_rows"][-1][1] == {
+        "__type__": "decimal", "value": "820383.5466"
+    }
+    assert cases["AW2025-009"]["expected_columns"] == ["ProductID", "Name", "TotalQuantity"]
+    assert cases["AW2025-009"]["expected_row_count"] == 10
+    assert cases["AW2025-009"]["expected_rows"][0][2] == 8311
+    assert cases["AW2025-009"]["required_sql_invariants"] == [
+        "table:Sales.SalesOrderDetail", "table:Production.Product", "aggregate:SUM", "top:10"
+    ]
+    assert cases["AW2025-011"]["expected_columns"] == ["ProductID", "Name", "TotalSales"]
+    assert cases["AW2025-011"]["expected_row_count"] == 5
+    assert cases["AW2025-011"]["expected_rows"][0][2] == {
+        "__type__": "decimal", "value": "4400592.800400"
+    }
+    assert cases["AW2025-011"]["required_sql_invariants"] == [
+        "table:Sales.SalesOrderDetail", "table:Production.Product", "aggregate:SUM", "top:5"
+    ]
+    assert cases["AW2025-014"]["expected_columns"] == ["OrderYear", "OrderMonth", "TotalSales"]
+    assert cases["AW2025-014"]["expected_row_count"] == 38
+    assert cases["AW2025-014"]["expected_rows"][20] == [
+        2024, 1, {"__type__": "decimal", "value": "2340061.5521"}
+    ]
+    assert cases["AW2025-014"]["required_sql_invariants"] == [
+        "table:Sales.SalesOrderHeader", "aggregate:SUM"
+    ]
+    for case_id in ("AW2025-001", "AW2025-009", "AW2025-011", "AW2025-014"):
+        assert cases[case_id]["forbidden_sql_invariants"] == []
+        assert cases[case_id]["order_sensitive"] is True
+        assert cases[case_id]["numeric_tolerance"] is None
+
+
+def test_second_batch_expectations_have_no_proposal_only_fields_and_reconcile_2024_total():
+    cases = {case["case_id"]: case for case in load_dataset()["cases"]}
+    monthly_total = sum(
+        Decimal(row[2]["value"])
+        for row in cases["AW2025-014"]["expected_rows"]
+        if row[0] == 2024
+    )
+    assert monthly_total == Decimal("49020486.5120")
+    assert cases["AW2025-010"]["expected_rows"] == [[
+        {"__type__": "decimal", "value": "49020486.5120"}
+    ]]
+    for case_id in ("AW2025-001", "AW2025-009", "AW2025-011", "AW2025-014"):
+        assert not {"reference_sql", "ordering_policy", "captured_result"}.intersection(
+            cases[case_id]
+        )
+
+
+def test_second_batch_promoted_rows_match_reviewed_evidence_exactly():
+    cases = {case["case_id"]: case for case in load_dataset()["cases"]}
+    expected_row_digests = {
+        "AW2025-001": "d4ed2a4a6989bd02acc533831556fd6002d7e88adcfc6cd9b643d08d77bb300d",
+        "AW2025-009": "2370003689626ef60b269e4886e7dc955160dbbe3f3e54f71f9f44ec7ccd1d38",
+        "AW2025-011": "22dcd80bb5d7250ed77dd5d31595d6e2ad45117f10c07fdce7c31fb3253e110e",
+        "AW2025-014": "5a4d4399048d6c2724c5ebd623601db7df0cd025b912e33b7ac81b182f4ed268",
+    }
+    for case_id, expected_digest in expected_row_digests.items():
+        rows = cases[case_id]["expected_rows"]
+        digest = hashlib.sha256(
+            json.dumps(rows, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        assert digest == expected_digest
+    assert all(
+        isinstance(row[2], int) and not isinstance(row[2], bool)
+        for row in cases["AW2025-009"]["expected_rows"]
+    )
 
 
 def test_verified_cases_do_not_contain_proposal_only_fields():
