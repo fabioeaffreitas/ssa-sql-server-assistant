@@ -55,7 +55,7 @@ def result_for(case, max_rows=200, truncated=False):
     )
 
 
-def test_exactly_nine_cases_are_verified_and_other_cases_remain_review_required():
+def test_exactly_eleven_cases_are_verified_and_other_cases_remain_review_required():
     dataset, cases = load_cases()
 
     assert dataset["schema_version"] == 1
@@ -67,6 +67,7 @@ def test_exactly_nine_cases_are_verified_and_other_cases_remain_review_required(
     assert verified_ids == {
         "AW2025-001",
         "AW2025-004",
+        "AW2025-006",
         "AW2025-007",
         "AW2025-008",
         "AW2025-010",
@@ -74,13 +75,14 @@ def test_exactly_nine_cases_are_verified_and_other_cases_remain_review_required(
         "AW2025-011",
         "AW2025-012",
         "AW2025-014",
+        "AW2025-013",
     }
-    assert len(verified_ids) == 9
+    assert len(verified_ids) == 11
     assert [
         case_id for case_id, case in cases.items()
         if case["review_status"] == "review_required"
-    ] == ["AW2025-002", "AW2025-003", "AW2025-005", "AW2025-006", "AW2025-013"]
-    assert sum(case["review_status"] == "review_required" for case in cases.values()) == 5
+    ] == ["AW2025-002", "AW2025-003", "AW2025-005"]
+    assert sum(case["review_status"] == "review_required" for case in cases.values()) == 3
     assert sum(case["review_status"] == "excluded" for case in cases.values()) == 0
     assert all(
         case["review_status"] == "review_required"
@@ -223,3 +225,17 @@ def test_verified_cases_have_complete_rows_and_supported_invariants():
     ]
     assert cases["AW2025-004"]["numeric_tolerance"] is None
     assert cases["AW2025-012"]["numeric_tolerance"] is None
+
+
+def test_aw013_complete_and_permuted_result_passes_but_truncated_result_is_not_evaluated():
+    _, cases = load_cases()
+    case = cases["AW2025-013"]
+    result = result_for(case)
+    result.rows.reverse()
+    assert compare_semantics(case, "SELECT p.ProductID, p.Name FROM Production.Product AS p WHERE p.ProductSubcategoryID IS NULL;", result, True).status == "pass"
+    truncated = result_for(case, max_rows=100, truncated=True)
+    truncated.rows = truncated.rows[:100]
+    truncated.row_count = 100
+    outcome = compare_semantics(case, "SELECT p.ProductID, p.Name FROM Production.Product AS p WHERE p.ProductSubcategoryID IS NULL;", truncated, True)
+    assert outcome.status == "not_evaluated"
+    assert "query_result_truncated" in outcome.failure_reasons

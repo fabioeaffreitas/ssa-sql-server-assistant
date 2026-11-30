@@ -114,27 +114,29 @@ def test_no_secrets_connection_strings_or_generated_sql_are_present():
     assert not any(pattern in raw for pattern in forbidden_patterns)
 
 
-def test_dataset_contains_exactly_the_nine_approved_verified_cases():
+def test_dataset_contains_exactly_the_eleven_approved_verified_cases():
     cases = load_dataset()["cases"]
 
     verified_ids = [case["case_id"] for case in cases if case["review_status"] == "verified"]
     assert verified_ids == [
         "AW2025-001",
         "AW2025-004",
+        "AW2025-006",
         "AW2025-007",
         "AW2025-008",
         "AW2025-009",
         "AW2025-010",
         "AW2025-011",
         "AW2025-012",
+        "AW2025-013",
         "AW2025-014",
     ]
     assert len(cases) == 14
     assert len(set(case["case_id"] for case in cases)) == 14
-    assert len(verified_ids) == 9
+    assert len(verified_ids) == 11
     review_ids = [case["case_id"] for case in cases if case["review_status"] == "review_required"]
-    assert review_ids == ["AW2025-002", "AW2025-003", "AW2025-005", "AW2025-006", "AW2025-013"]
-    assert sum(case["review_status"] == "review_required" for case in cases) == 5
+    assert review_ids == ["AW2025-002", "AW2025-003", "AW2025-005"]
+    assert sum(case["review_status"] == "review_required" for case in cases) == 3
     assert sum(case["review_status"] == "excluded" for case in cases) == 0
     assert all(
         case["review_status"] == "review_required"
@@ -244,6 +246,51 @@ def test_second_batch_promoted_rows_match_reviewed_evidence_exactly():
         isinstance(row[2], int) and not isinstance(row[2], bool)
         for row in cases["AW2025-009"]["expected_rows"]
     )
+
+
+def test_third_batch_promoted_rows_are_complete_and_independently_digested():
+    cases = {case["case_id"]: case for case in load_dataset()["cases"]}
+    assert cases["AW2025-006"]["expected_columns"] == ["CustomerID", "CustomerName", "TotalSales"]
+    assert cases["AW2025-006"]["expected_row_count"] == 5
+    assert len(cases["AW2025-006"]["expected_rows"]) == 5
+    assert cases["AW2025-006"]["expected_rows"][0] == [
+        29818, "Brakes and Gears", {"__type__": "decimal", "value": "989184.0820"}
+    ]
+    assert cases["AW2025-006"]["required_sql_invariants"] == [
+        "table:Sales.Customer", "table:Sales.SalesOrderHeader", "table:Sales.Store",
+        "table:Person.Person", "aggregate:SUM", "top:5"
+    ]
+    assert cases["AW2025-013"]["expected_columns"] == ["ProductID", "Name"]
+    assert cases["AW2025-013"]["expected_row_count"] == 209
+    assert len(cases["AW2025-013"]["expected_rows"]) == 209
+    assert cases["AW2025-013"]["expected_rows"][0] == [1, "Adjustable Race"]
+    assert cases["AW2025-013"]["expected_rows"][-1] == [679, "Rear Derailleur Cage"]
+    assert cases["AW2025-013"]["required_sql_invariants"] == ["table:Production.Product"]
+    for case_id in ("AW2025-006", "AW2025-013"):
+        assert cases[case_id]["forbidden_sql_invariants"] == []
+        assert cases[case_id]["review_status"] == "verified"
+        assert cases[case_id]["numeric_tolerance"] is None
+    assert cases["AW2025-006"]["order_sensitive"] is True
+    assert cases["AW2025-013"]["order_sensitive"] is False
+    digests = {
+        "AW2025-006": "c74464260088c37e40aa4739b11cf1ad3791188cd69e67230629c5b71b484064",
+        "AW2025-013": "c42763ac33697706bdbab74570fd1465fb6b6301a4af6f60b38a5b309db4ac01",
+    }
+    for case_id, expected_digest in digests.items():
+        digest = hashlib.sha256(
+            json.dumps(cases[case_id]["expected_rows"], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        assert digest == expected_digest
+
+
+def test_third_batch_expectations_reconcile_and_have_no_proposal_fields():
+    cases = {case["case_id"]: case for case in load_dataset()["cases"]}
+    assert [
+        [row[0], row[2]] for row in cases["AW2025-006"]["expected_rows"]
+    ] == cases["AW2025-001"]["expected_rows"][:5]
+    assert sum(Decimal(row[2]["value"]) for row in cases["AW2025-014"]["expected_rows"] if row[0] == 2024) == Decimal("49020486.5120")
+    for case_id in ("AW2025-006", "AW2025-013"):
+        assert not {"reference_sql", "ordering_policy", "captured_result", "source_capture", "proposal_schema_version"}.intersection(cases[case_id])
 
 
 def test_verified_cases_do_not_contain_proposal_only_fields():

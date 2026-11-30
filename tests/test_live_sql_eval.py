@@ -156,21 +156,23 @@ def test_verified_cases_are_evaluated_and_remaining_cases_are_not_evaluated():
     assert [row["case_id"] for row in rows if row["review_status"] == "verified"] == [
         "AW2025-001",
         "AW2025-004",
+        "AW2025-006",
         "AW2025-007",
         "AW2025-008",
         "AW2025-009",
         "AW2025-010",
         "AW2025-011",
         "AW2025-012",
+        "AW2025-013",
         "AW2025-014",
     ]
-    assert sum(row["semantic_status"] == "fail" for row in rows) == 9
-    assert sum(row["semantic_status"] == "not_evaluated" for row in rows) == 5
+    assert sum(row["semantic_status"] == "fail" for row in rows) == 11
+    assert sum(row["semantic_status"] == "not_evaluated" for row in rows) == 3
     assert all(row["pipeline_success"] is True for row in rows)
     metrics = evaluator.summary_metrics(rows)
     assert metrics["semantic_pass_count"] == 0
-    assert metrics["semantic_fail_count"] == 9
-    assert metrics["semantic_not_evaluated_count"] == 5
+    assert metrics["semantic_fail_count"] == 11
+    assert metrics["semantic_not_evaluated_count"] == 3
     assert metrics["semantic_accuracy"] == 0.0
 
 
