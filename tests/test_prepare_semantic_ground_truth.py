@@ -207,6 +207,63 @@ def third_batch_capture(rows_by_id=None):
     }
 
 
+def large_cardinality_capture():
+    rows_by_id = {
+        "AW2025-002": [[1, {"__type__": "decimal", "value": "10.0000"}], [2, {"__type__": "decimal", "value": "20.0000"}]],
+        "AW2025-003": [[1, {"__type__": "decimal", "value": "11.0000"}], [2, {"__type__": "decimal", "value": "21.0000"}]],
+        "AW2025-005": [[1, 2], [2, 1], [3, 0]],
+    }
+    cases = []
+    for case_id, rows in rows_by_id.items():
+        registered = prepare.REFERENCE_CASES_BY_ID[case_id]
+        cases.append({
+            "case_id": case_id,
+            "question": registered["question"],
+            "reference_sql": registered["sql"],
+            "ordering_policy": registered["ordering_policy"],
+            "captured_result": {
+                "columns": registered["expected_columns"],
+                "rows": rows,
+                "row_count": len(rows),
+                "truncated": False,
+                "top_n_complete": None,
+                "effective_capture_limit": 20000,
+                "complete": True,
+                "expected_row_count": len(rows),
+            },
+        })
+    return {
+        "capture_schema_version": 1,
+        "captured_at_utc": "2026-12-01T12:13:28.487069+00:00",
+        "database": {"database_name": "AdventureWorks2025", "sql_server_version": "17.0.1000.7"},
+        "cardinality_diagnostics": {
+            "diagnostic_schema_version": 1,
+            "diagnosed_at_utc": "2026-12-01T12:13:28.487069+00:00",
+            "database_name": "AdventureWorks2025",
+            "sql_server_version": "17.0.1000.7",
+            "customer_count": 3,
+            "customers_with_orders": 2,
+            "customers_with_zero_orders": 1,
+            "sales_order_count": 3,
+            "distinct_sales_order_ids": 3,
+            "orphan_order_customers": 0,
+            "expected_reference_cardinalities": {"AW2025-002": 2, "AW2025-003": 2, "AW2025-005": 3},
+            "expected_cardinality_limits": {
+                case_id: {"row_count": count, "exceeds_reference_capture_limit": False, "exceeds_assistant_execution_limit": False}
+                for case_id, count in {"AW2025-002": 2, "AW2025-003": 2, "AW2025-005": 3}.items()
+            },
+            "consistency_checks": {
+                "sales_order_count_equals_distinct_sales_order_ids": True,
+                "orphan_order_customers_equals_zero": True,
+                "customer_partition_matches": True,
+                "customers_with_orders_do_not_exceed_sales_orders": True,
+            },
+            "failed_checks": [],
+        },
+        "cases": cases,
+    }
+
+
 def test_valid_capture_prepares_both_pilot_expectations(tmp_path):
     original_path = tmp_path / "expected_pre_promotion_dataset.json"
     write_pre_promotion_dataset(original_path)
@@ -326,6 +383,294 @@ def test_invalid_capture_evidence_fails_closed(tmp_path, mutator, message):
         prepare.prepare_proposal(capture_path, dataset_path, tmp_path / "output")
 
     assert not (tmp_path / "output").exists()
+
+
+def test_large_cardinality_evidence_is_validated_and_not_copied_to_expectations(tmp_path):
+    capture_path = tmp_path / "large_capture.json"
+    dataset_path = tmp_path / "semantic_cases.json"
+    write_json(capture_path, large_cardinality_capture())
+    write_pre_promotion_dataset(dataset_path)
+    original_capture_bytes = capture_path.read_bytes()
+    original_dataset_bytes = dataset_path.read_bytes()
+    output = prepare.prepare_proposal(
+        capture_path, dataset_path, tmp_path / "output",
+        case_ids=["AW2025-002", "AW2025-003", "AW2025-005"],
+    )
+    proposal = json.loads(output.read_text(encoding="utf-8"))
+    large_cases = [
+        case for case in proposal["dataset"]["cases"]
+        if case["case_id"] in {"AW2025-002", "AW2025-003", "AW2025-005"}
+    ]
+    assert all("cardinality_diagnostics" not in case for case in large_cases)
+    assert proposal["source_capture"]["database_name"] == "AdventureWorks2025"
+    for case in large_cases:
+        case_id = case["case_id"]
+        registered = prepare.REFERENCE_CASES_BY_ID[case_id]
+        captured = next(item for item in large_cardinality_capture()["cases"] if item["case_id"] == case_id)
+        result = captured["captured_result"]
+        assert case["expected_columns"] == registered["expected_columns"]
+        assert case["required_sql_invariants"] == registered["required_sql_invariants"]
+        assert case["forbidden_sql_invariants"] == registered["forbidden_sql_invariants"]
+        assert case["expected_rows"] == result["rows"]
+        assert case["expected_row_count"] == result["row_count"]
+        assert case["order_sensitive"] == registered["order_sensitive"]
+        assert case["numeric_tolerance"] == registered["numeric_tolerance"]
+        for capture_only in ("cardinality_diagnostics", "effective_capture_limit", "complete", "truncated", "top_n_complete"):
+            assert capture_only not in case
+    assert capture_path.read_bytes() == original_capture_bytes
+    assert dataset_path.read_bytes() == original_dataset_bytes
+
+
+def test_large_cardinality_tampered_diagnostic_evidence_is_rejected_without_output(tmp_path):
+    capture = large_cardinality_capture()
+    capture["cardinality_diagnostics"]["customer_count"] = 4
+    capture_path = tmp_path / "large_capture.json"
+    dataset_path = tmp_path / "semantic_cases.json"
+    write_json(capture_path, capture)
+    write_pre_promotion_dataset(dataset_path)
+    with pytest.raises(prepare.GroundTruthPreparationError, match="contradictory"):
+        prepare.prepare_proposal(
+            capture_path, dataset_path, tmp_path / "output",
+            case_ids=["AW2025-002", "AW2025-003", "AW2025-005"],
+        )
+    assert not (tmp_path / "output").exists()
+
+
+def _assert_large_proposal_rejected(tmp_path, capture, message=None):
+    capture_path = tmp_path / "rejected.json"
+    dataset_path = tmp_path / "semantic_cases.json"
+    write_json(capture_path, capture)
+    write_pre_promotion_dataset(dataset_path)
+    context = pytest.raises(prepare.GroundTruthPreparationError, match=message) if message else pytest.raises(prepare.GroundTruthPreparationError)
+    with context:
+        prepare.prepare_proposal(
+            capture_path, dataset_path, tmp_path / "output",
+            case_ids=["AW2025-002", "AW2025-003", "AW2025-005"],
+        )
+    assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda capture: capture.pop("cardinality_diagnostics"),
+    lambda capture: capture["cardinality_diagnostics"].update({"diagnostic_schema_version": 2}),
+    lambda capture: capture["cardinality_diagnostics"].update({"database_name": "OtherDatabase"}),
+    lambda capture: capture["cardinality_diagnostics"].update({"sql_server_version": "OtherVersion"}),
+    lambda capture: capture["cardinality_diagnostics"].update({"diagnosed_at_utc": "not-a-timestamp"}),
+    lambda capture: capture["cardinality_diagnostics"].update({"diagnosed_at_utc": "2026-12-01T12:13:28+01:00"}),
+])
+def test_large_proposal_rejects_missing_or_contradictory_diagnostic_provenance(tmp_path, mutation):
+    capture = large_cardinality_capture()
+    mutation(capture)
+    _assert_large_proposal_rejected(tmp_path, capture)
+
+
+def _internally_failed_large_capture(check_name):
+    capture = large_cardinality_capture()
+    evidence = capture["cardinality_diagnostics"]
+    if check_name == "sales_order_count_equals_distinct_sales_order_ids":
+        evidence["distinct_sales_order_ids"] = 2
+    elif check_name == "orphan_order_customers_equals_zero":
+        evidence["orphan_order_customers"] = 1
+    elif check_name == "customer_partition_matches":
+        evidence["customer_count"] = 4
+    elif check_name == "customers_with_orders_do_not_exceed_sales_orders":
+        evidence["sales_order_count"] = 1
+        evidence["distinct_sales_order_ids"] = 1
+    counts = evidence
+    checks = {
+        "sales_order_count_equals_distinct_sales_order_ids": counts["sales_order_count"] == counts["distinct_sales_order_ids"],
+        "orphan_order_customers_equals_zero": counts["orphan_order_customers"] == 0,
+        "customer_partition_matches": (
+            counts["customers_with_orders"] + counts["customers_with_zero_orders"] == counts["customer_count"]
+            if counts["orphan_order_customers"] == 0 else False
+        ),
+        "customers_with_orders_do_not_exceed_sales_orders": counts["customers_with_orders"] <= counts["sales_order_count"],
+    }
+    evidence["consistency_checks"] = checks
+    evidence["failed_checks"] = [name for name, passed in checks.items() if not passed]
+    evidence["expected_reference_cardinalities"] = {
+        "AW2025-002": counts["customers_with_orders"],
+        "AW2025-003": counts["customers_with_orders"],
+        "AW2025-005": counts["customer_count"],
+    }
+    for case_id, row_count in evidence["expected_reference_cardinalities"].items():
+        evidence["expected_cardinality_limits"][case_id] = {
+            "row_count": row_count,
+            "exceeds_reference_capture_limit": row_count > 1000,
+            "exceeds_assistant_execution_limit": row_count > 100,
+        }
+    return capture
+
+
+@pytest.mark.parametrize("check_name", [
+    "sales_order_count_equals_distinct_sales_order_ids",
+    "orphan_order_customers_equals_zero",
+    "customer_partition_matches",
+    "customers_with_orders_do_not_exceed_sales_orders",
+])
+def test_internally_consistent_failed_diagnostic_evidence_is_rejected(tmp_path, check_name):
+    capture_path = tmp_path / "failed_diagnostic.json"
+    dataset_path = tmp_path / "semantic_cases.json"
+    write_json(capture_path, _internally_failed_large_capture(check_name))
+    write_pre_promotion_dataset(dataset_path)
+    with pytest.raises(prepare.GroundTruthPreparationError, match="did not all pass"):
+        prepare.prepare_proposal(
+            capture_path, dataset_path, tmp_path / "output",
+            case_ids=["AW2025-002", "AW2025-003", "AW2025-005"],
+        )
+    assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda evidence: evidence.update({"diagnostic_schema_version": True}),
+    lambda evidence: evidence.update({"customer_count": 3.0}),
+    lambda evidence: evidence["expected_reference_cardinalities"].update({"AW2025-002": True}),
+    lambda evidence: evidence["consistency_checks"].update({"customer_partition_matches": 1}),
+    lambda evidence: evidence["expected_cardinality_limits"]["AW2025-002"].update({"row_count": True}),
+    lambda evidence: evidence["expected_cardinality_limits"]["AW2025-002"].update({"exceeds_reference_capture_limit": 1}),
+    lambda evidence: evidence.update({"failed_checks": ""}),
+])
+def test_large_diagnostic_evidence_rejects_strict_type_violations(tmp_path, mutation):
+    capture = large_cardinality_capture()
+    mutation(capture["cardinality_diagnostics"])
+    capture_path = tmp_path / "typed.json"
+    dataset_path = tmp_path / "semantic_cases.json"
+    write_json(capture_path, capture)
+    write_pre_promotion_dataset(dataset_path)
+    with pytest.raises(prepare.GroundTruthPreparationError):
+        prepare.prepare_proposal(
+            capture_path, dataset_path, tmp_path / "output",
+            case_ids=["AW2025-002", "AW2025-003", "AW2025-005"],
+        )
+    assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda result: result.update({"effective_capture_limit": 19999}),
+    lambda result: result.update({"effective_capture_limit": 20000.0}),
+    lambda result: result.update({"expected_row_count": 1}),
+    lambda result: result.update({"expected_row_count": 2.0}),
+    lambda result: result.update({"row_count": 1}),
+    lambda result: result.update({"row_count": 2.0}),
+    lambda result: result.update({"complete": False}),
+    lambda result: result.pop("complete"),
+    lambda result: result.update({"truncated": True}),
+    lambda result: result.update({"top_n_complete": False}),
+    lambda result: result["rows"].__setitem__(0, [1, {"__type__": "decimal", "value": "NaN"}]),
+    lambda result: result["rows"].__setitem__(0, [1, {"__type__": "decimal", "value": "1.000"}]),
+    lambda result: result["rows"].__setitem__(0, [1, {"__type__": "decimal", "value": 1.0}]),
+    lambda result: result["rows"].__setitem__(1, [1, {"__type__": "decimal", "value": "20.0000"}]),
+])
+def test_large_result_evidence_rejects_integrity_and_type_mutations(tmp_path, mutation):
+    capture = large_cardinality_capture()
+    mutation(capture["cases"][0]["captured_result"])
+    capture_path = tmp_path / "result.json"
+    dataset_path = tmp_path / "semantic_cases.json"
+    write_json(capture_path, capture)
+    write_pre_promotion_dataset(dataset_path)
+    with pytest.raises(prepare.GroundTruthPreparationError):
+        prepare.prepare_proposal(
+            capture_path, dataset_path, tmp_path / "output",
+            case_ids=["AW2025-002", "AW2025-003", "AW2025-005"],
+        )
+    assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize("value", [True, -1, 1.0, None])
+def test_large_proposal_rejects_invalid_order_count_values(tmp_path, value):
+    capture = large_cardinality_capture()
+    capture["cases"][2]["captured_result"]["rows"][0][1] = value
+    capture_path = tmp_path / "count.json"
+    dataset_path = tmp_path / "semantic_cases.json"
+    write_json(capture_path, capture)
+    write_pre_promotion_dataset(dataset_path)
+    with pytest.raises(prepare.GroundTruthPreparationError):
+        prepare.prepare_proposal(
+            capture_path, dataset_path, tmp_path / "output",
+            case_ids=["AW2025-002", "AW2025-003", "AW2025-005"],
+        )
+    assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda capture: capture["cases"][1]["captured_result"]["rows"].__setitem__(1, [9, {"__type__": "decimal", "value": "21.0000"}]),
+    lambda capture: capture["cases"][2]["captured_result"]["rows"].__setitem__(1, [4, 1]),
+    lambda capture: capture["cases"][2]["captured_result"]["rows"].__setitem__(0, [1, 3]),
+    lambda capture: capture["cases"][2]["captured_result"]["rows"].__setitem__(2, [3, 1]),
+])
+def test_large_cross_case_and_aggregate_reconciliation_rejects_mismatch(tmp_path, mutation):
+    capture = large_cardinality_capture()
+    mutation(capture)
+    capture_path = tmp_path / "reconcile.json"
+    dataset_path = tmp_path / "semantic_cases.json"
+    write_json(capture_path, capture)
+    write_pre_promotion_dataset(dataset_path)
+    with pytest.raises(prepare.GroundTruthPreparationError):
+        prepare.prepare_proposal(
+            capture_path, dataset_path, tmp_path / "output",
+            case_ids=["AW2025-002", "AW2025-003", "AW2025-005"],
+        )
+    assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize("capture_timestamp, diagnostic_timestamp", [
+    ("2026-12-01T12:13:28.487069", "2026-12-01T12:13:28.487069+00:00"),
+    ("2026-12-01T12:13:28.487069+00:00", "2026-12-01T12:13:28.487069"),
+    ("2026-12-01T12:13:28.487069+00:00", "2026-12-01T12:13:29+00:00"),
+])
+def test_large_timestamp_provenance_requires_utc_ordering(tmp_path, capture_timestamp, diagnostic_timestamp):
+    capture = large_cardinality_capture()
+    capture["captured_at_utc"] = capture_timestamp
+    capture["cardinality_diagnostics"]["diagnosed_at_utc"] = diagnostic_timestamp
+    capture_path = tmp_path / "timestamps.json"
+    dataset_path = tmp_path / "semantic_cases.json"
+    write_json(capture_path, capture)
+    write_pre_promotion_dataset(dataset_path)
+    with pytest.raises(prepare.GroundTruthPreparationError):
+        prepare.prepare_proposal(
+            capture_path, dataset_path, tmp_path / "output",
+            case_ids=["AW2025-002", "AW2025-003", "AW2025-005"],
+        )
+    assert not (tmp_path / "output").exists()
+
+
+def test_approximately_20000_row_proposal_is_valid(tmp_path):
+    capture = large_cardinality_capture()
+    rows = [[index, {"__type__": "decimal", "value": "1.0000"}] for index in range(20000)]
+    capture["cases"][0]["captured_result"]["rows"] = rows
+    capture["cases"][0]["captured_result"]["row_count"] = 20000
+    capture["cases"][0]["captured_result"]["expected_row_count"] = 20000
+    capture["cases"] = [capture["cases"][0]]
+    evidence = capture["cardinality_diagnostics"]
+    evidence["customer_count"] = 20000
+    evidence["customers_with_orders"] = 20000
+    evidence["customers_with_zero_orders"] = 0
+    evidence["sales_order_count"] = 20000
+    evidence["distinct_sales_order_ids"] = 20000
+    evidence["expected_reference_cardinalities"] = {
+        "AW2025-002": 20000, "AW2025-003": 20000, "AW2025-005": 20000
+    }
+    evidence["expected_cardinality_limits"] = {
+        case_id: {"row_count": 20000, "exceeds_reference_capture_limit": True, "exceeds_assistant_execution_limit": True}
+        for case_id in ("AW2025-002", "AW2025-003", "AW2025-005")
+    }
+    evidence["consistency_checks"] = {
+        "sales_order_count_equals_distinct_sales_order_ids": True,
+        "orphan_order_customers_equals_zero": True,
+        "customer_partition_matches": True,
+        "customers_with_orders_do_not_exceed_sales_orders": True,
+    }
+    evidence["failed_checks"] = []
+    capture_path = tmp_path / "large.json"
+    dataset_path = tmp_path / "semantic_cases.json"
+    write_json(capture_path, capture)
+    write_pre_promotion_dataset(dataset_path)
+    output = prepare.prepare_proposal(
+        capture_path, dataset_path, tmp_path / "output", case_ids=["AW2025-002"]
+    )
+    proposal = json.loads(output.read_text(encoding="utf-8"))
+    case = next(item for item in proposal["dataset"]["cases"] if item["case_id"] == "AW2025-002")
+    assert case["expected_row_count"] == 20000
 
 
 @pytest.mark.parametrize(

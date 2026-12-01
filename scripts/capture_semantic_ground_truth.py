@@ -360,10 +360,76 @@ ORDER BY
             "but semantic comparison is order-insensitive."
         ),
     },
+    {
+        "case_id": "AW2025-002",
+        "question": "Show total sales before tax and freight by customer.",
+        "sql": """SELECT soh.CustomerID, SUM(soh.SubTotal) AS TotalSales
+FROM Sales.SalesOrderHeader AS soh
+GROUP BY soh.CustomerID
+ORDER BY soh.CustomerID ASC;""",
+        "ordering_policy": "CustomerID ascending reference presentation; semantic comparison is order-insensitive.",
+        "top_n": None,
+        "expected_columns": ["CustomerID", "TotalSales"],
+        "expected_row_count": None,
+        "required_sql_invariants": ["table:Sales.SalesOrderHeader", "aggregate:SUM"],
+        "forbidden_sql_invariants": [],
+        "order_sensitive": False,
+        "numeric_tolerance": None,
+        "business_definition": (
+            "Total sales means SUM(SubTotal), excluding tax and freight. Include all "
+            "order statuses and represented customers only. CustomerID is the customer identity."
+        ),
+    },
+    {
+        "case_id": "AW2025-003",
+        "question": "Show total sales including tax and freight by customer.",
+        "sql": """SELECT soh.CustomerID, SUM(soh.TotalDue) AS TotalSales
+FROM Sales.SalesOrderHeader AS soh
+GROUP BY soh.CustomerID
+ORDER BY soh.CustomerID ASC;""",
+        "ordering_policy": "CustomerID ascending reference presentation; semantic comparison is order-insensitive.",
+        "top_n": None,
+        "expected_columns": ["CustomerID", "TotalSales"],
+        "expected_row_count": None,
+        "required_sql_invariants": ["table:Sales.SalesOrderHeader", "aggregate:SUM"],
+        "forbidden_sql_invariants": [],
+        "order_sensitive": False,
+        "numeric_tolerance": None,
+        "business_definition": (
+            "Total sales means SUM(TotalDue), including tax and freight. Include all "
+            "order statuses and represented customers only. CustomerID is the customer identity."
+        ),
+    },
+    {
+        "case_id": "AW2025-005",
+        "question": "Show the number of sales orders per customer.",
+        "sql": """SELECT c.CustomerID, COUNT(soh.SalesOrderID) AS SalesOrderCount
+FROM Sales.Customer AS c
+LEFT JOIN Sales.SalesOrderHeader AS soh
+    ON soh.CustomerID = c.CustomerID
+GROUP BY c.CustomerID
+ORDER BY c.CustomerID ASC;""",
+        "ordering_policy": "CustomerID ascending reference presentation; semantic comparison is order-insensitive.",
+        "top_n": None,
+        "expected_columns": ["CustomerID", "SalesOrderCount"],
+        "expected_row_count": None,
+        "required_sql_invariants": [
+            "table:Sales.Customer", "table:Sales.SalesOrderHeader", "aggregate:COUNT"
+        ],
+        "forbidden_sql_invariants": [],
+        "order_sensitive": False,
+        "numeric_tolerance": None,
+        "business_definition": (
+            "Include all customers, including customers with zero orders, and all order "
+            "statuses. CustomerID is the customer identity."
+        ),
+    },
 )
 
 REFERENCE_CASES_BY_ID = {case["case_id"]: case for case in REFERENCE_CASES}
 PILOT_CASE_IDS = ("AW2025-004", "AW2025-012")
+LARGE_CARDINALITY_CASE_IDS = ("AW2025-002", "AW2025-003", "AW2025-005")
+LARGE_CARDINALITY_LIMIT = 20_000
 
 
 def select_reference_cases(case_ids: Sequence[str] | None = None) -> tuple[dict[str, Any], ...]:
@@ -405,16 +471,75 @@ def _row_mapping(cursor: Any, row: Any) -> dict[str, Any]:
     return {column: _json_value(value) for column, value in zip(columns, row)}
 
 
-def _capture_query(cursor: Any, case: dict[str, Any]) -> dict[str, Any]:
+def _validate_large_rows(
+    case_id: str,
+    rows: Sequence[Any],
+    expected_row_count: int,
+) -> dict[str, Any]:
+    """Validate large-case shape and return set-based reconciliation evidence."""
+
+    if len(rows) != expected_row_count:
+        raise GroundTruthCaptureError(
+            f"{case_id} returned {len(rows)} rows; expected exactly "
+            f"{expected_row_count}."
+        )
+    customer_ids: set[int] = set()
+    zero_order_ids: set[int] = set()
+    total_order_count = 0
+    for row in rows:
+        try:
+            if len(row) != 2:
+                raise GroundTruthCaptureError(f"{case_id} returned a malformed row.")
+            customer_id, value = row[0], row[1]
+        except GroundTruthCaptureError:
+            raise
+        except (AttributeError, IndexError, KeyError, TypeError) as exc:
+            raise GroundTruthCaptureError(f"{case_id} returned a malformed row.") from exc
+        if isinstance(customer_id, bool) or not isinstance(customer_id, int):
+            raise GroundTruthCaptureError(f"{case_id} returned an invalid CustomerID.")
+        if customer_id in customer_ids:
+            raise GroundTruthCaptureError(f"{case_id} returned duplicate CustomerID values.")
+        customer_ids.add(customer_id)
+        if case_id in {"AW2025-002", "AW2025-003"}:
+            if not isinstance(value, Decimal) or not value.is_finite() or value.as_tuple().exponent != -4:
+                raise GroundTruthCaptureError(
+                    f"{case_id} returned a NULL or invalid four-decimal monetary value."
+                )
+        else:
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise GroundTruthCaptureError(
+                    "AW2025-005 returned a NULL, invalid, or negative order count."
+                )
+            total_order_count += value
+            if value == 0:
+                zero_order_ids.add(customer_id)
+    return {
+        "customer_ids": customer_ids,
+        "zero_order_ids": zero_order_ids,
+        "total_order_count": total_order_count,
+    }
+
+
+def _capture_query(
+    cursor: Any,
+    case: dict[str, Any],
+    *,
+    expected_row_count: int | None = None,
+) -> dict[str, Any]:
     """Execute one approved query and fail instead of silently truncating."""
 
     sql = validate_sql(case["sql"])
     cursor.execute(sql)
-    rows = cursor.fetchmany(SAFETY_ROW_LIMIT + 1)
-    if len(rows) > SAFETY_ROW_LIMIT:
+    effective_limit = (
+        LARGE_CARDINALITY_LIMIT
+        if case["case_id"] in LARGE_CARDINALITY_CASE_IDS
+        else SAFETY_ROW_LIMIT
+    )
+    rows = cursor.fetchmany(effective_limit + 1)
+    if len(rows) > effective_limit:
         raise GroundTruthCaptureError(
             f"{case['case_id']} exceeded the capture safety limit of "
-            f"{SAFETY_ROW_LIMIT} rows."
+            f"{effective_limit:,} rows."
         )
 
     columns = [column[0] for column in cursor.description]
@@ -423,7 +548,8 @@ def _capture_query(cursor: Any, case: dict[str, Any]) -> dict[str, Any]:
         raise GroundTruthCaptureError(
             f"{case['case_id']} returned unexpected columns."
         )
-    expected_row_count = case.get("expected_row_count")
+    if expected_row_count is None:
+        expected_row_count = case.get("expected_row_count")
     if expected_row_count is not None and len(rows) != expected_row_count:
         if case["case_id"] == "AW2025-010":
             raise GroundTruthCaptureError(
@@ -433,18 +559,28 @@ def _capture_query(cursor: Any, case: dict[str, Any]) -> dict[str, Any]:
             f"{case['case_id']} returned {len(rows)} rows; expected "
             f"exactly {expected_row_count}."
         )
+    observations = None
+    if case["case_id"] in LARGE_CARDINALITY_CASE_IDS:
+        if expected_row_count is None:
+            raise GroundTruthCaptureError("Large-cardinality expected row count is missing.")
+        observations = _validate_large_rows(case["case_id"], rows, expected_row_count)
     serialized_rows = [
         [_json_value(value) for value in row]
         for row in rows
     ]
     top_n = case["top_n"]
-    return {
+    result = {
         "columns": columns,
         "rows": serialized_rows,
         "row_count": len(serialized_rows),
         "truncated": False,
         "top_n_complete": None if top_n is None else len(serialized_rows) >= top_n,
     }
+    if observations is not None:
+        result["_large_observations"] = observations
+        result["effective_capture_limit"] = effective_limit
+        result["complete"] = True
+    return result
 
 
 def _validate_identity(cursor: Any, configuration: SQLConfiguration) -> dict[str, str]:
@@ -473,12 +609,43 @@ def _validate_identity(cursor: Any, configuration: SQLConfiguration) -> dict[str
     }
 
 
+def _reconcile_large_cases(
+    observations: dict[str, dict[str, Any]],
+    diagnostic_report: dict[str, Any],
+    selected_ids: set[str],
+) -> None:
+    """Apply cross-case and diagnostic cardinality checks with set operations."""
+
+    expected = diagnostic_report["expected_reference_cardinalities"]
+    for case_id in selected_ids & set(LARGE_CARDINALITY_CASE_IDS):
+        if observations[case_id]["row_count"] != expected[case_id]:
+            raise GroundTruthCaptureError(
+                f"{case_id} row count does not agree with fresh diagnostics."
+            )
+    if {"AW2025-002", "AW2025-003"}.issubset(selected_ids):
+        if observations["AW2025-002"]["customer_ids"] != observations["AW2025-003"]["customer_ids"]:
+            raise GroundTruthCaptureError("AW2025-002 and AW2025-003 CustomerID sets differ.")
+    if "AW2025-005" in selected_ids:
+        five = observations["AW2025-005"]
+        if len(five["zero_order_ids"]) != diagnostic_report["customers_with_zero_orders"]:
+            raise GroundTruthCaptureError("AW2025-005 zero-order population disagrees with diagnostics.")
+        if five["total_order_count"] != diagnostic_report["sales_order_count"]:
+            raise GroundTruthCaptureError("AW2025-005 order-count total disagrees with diagnostics.")
+        positive_ids = five["customer_ids"] - five["zero_order_ids"]
+        for case_id in ("AW2025-002", "AW2025-003"):
+            if case_id in selected_ids and observations[case_id]["customer_ids"] != positive_ids:
+                raise GroundTruthCaptureError(
+                    f"{case_id} CustomerID set does not match AW2025-005 positive-order customers."
+                )
+
+
 def capture_ground_truth(
     output_dir: Path = DEFAULT_OUTPUT_DIR,
     *,
     connection_factory: Callable[[], Any] = get_connection,
     configuration_validator: Callable[[], SQLConfiguration] = validate_sql_configuration,
     captured_at: datetime | None = None,
+    diagnosed_at: datetime | None = None,
     case_ids: Sequence[str] | None = None,
 ) -> Path:
     """Capture both reference results and return the written artifact path."""
@@ -503,17 +670,86 @@ def capture_ground_truth(
     try:
         connection = connection_factory()
         cursor = connection.cursor()
-        identity = _validate_identity(cursor, configuration)
-        captured_timestamp = captured_at or datetime.now(timezone.utc)
+        large_selected = bool(set(case["case_id"] for case in selected_cases) & set(LARGE_CARDINALITY_CASE_IDS))
+        captured_timestamp = captured_at
+        if large_selected and captured_timestamp is not None and (
+            captured_timestamp.tzinfo is None
+            or captured_timestamp.utcoffset() is None
+            or captured_timestamp.utcoffset().total_seconds() != 0
+        ):
+            raise GroundTruthCaptureError(
+                "Large-cardinality capture timestamp must be timezone-aware UTC."
+            )
+        diagnostic_report = None
+        if large_selected:
+            if diagnosed_at is not None and (
+                diagnosed_at.tzinfo is None
+                or diagnosed_at.utcoffset() is None
+                or diagnosed_at.utcoffset().total_seconds() != 0
+            ):
+                raise GroundTruthCaptureError(
+                    "Diagnostic timestamp must be timezone-aware UTC."
+                )
+            from scripts.diagnose_semantic_ground_truth_cardinality import (
+                diagnose_cardinality_on_cursor,
+            )
+
+            try:
+                diagnostic_report = diagnose_cardinality_on_cursor(
+                    cursor, configuration, diagnosed_at=diagnosed_at
+                )
+            except Exception as exc:
+                raise GroundTruthCaptureError(
+                    "Fresh cardinality diagnostics failed."
+                ) from exc
+            for case_id in set(case["case_id"] for case in selected_cases) & set(LARGE_CARDINALITY_CASE_IDS):
+                expected = diagnostic_report["expected_reference_cardinalities"][case_id]
+                if expected > LARGE_CARDINALITY_LIMIT:
+                    raise GroundTruthCaptureError(
+                        f"{case_id} expected cardinality exceeds the {LARGE_CARDINALITY_LIMIT:,}-row ceiling."
+                    )
+            identity = {
+                "database_name": diagnostic_report["database_name"],
+                "sql_server_version": diagnostic_report["sql_server_version"],
+            }
+        else:
+            identity = _validate_identity(cursor, configuration)
+        if captured_timestamp is None:
+            captured_timestamp = datetime.now(timezone.utc)
+        if diagnostic_report is not None and (
+            datetime.fromisoformat(diagnostic_report["diagnosed_at_utc"]) > captured_timestamp
+        ):
+            raise GroundTruthCaptureError(
+                "Diagnostic timestamp must not be after capture timestamp."
+            )
         cases = []
+        observations: dict[str, dict[str, Any]] = {}
         for case in selected_cases:
+            case_id = case["case_id"]
+            expected_row_count = (
+                diagnostic_report["expected_reference_cardinalities"][case_id]
+                if diagnostic_report is not None and case_id in LARGE_CARDINALITY_CASE_IDS
+                else None
+            )
+            captured_result = _capture_query(
+                cursor, case, expected_row_count=expected_row_count
+            )
+            if case_id in LARGE_CARDINALITY_CASE_IDS:
+                large_observation = captured_result.pop("_large_observations")
+                large_observation["row_count"] = captured_result["row_count"]
+                observations[case_id] = large_observation
+                captured_result["expected_row_count"] = expected_row_count
             cases.append({
-                "case_id": case["case_id"],
+                "case_id": case_id,
                 "question": case["question"],
                 "reference_sql": case["sql"],
                 "ordering_policy": case["ordering_policy"],
-                "captured_result": _capture_query(cursor, case),
+                "captured_result": captured_result,
             })
+        if diagnostic_report is not None:
+            _reconcile_large_cases(observations, diagnostic_report, set(
+                case["case_id"] for case in selected_cases
+            ))
 
         output = {
             "capture_schema_version": 1,
@@ -521,6 +757,8 @@ def capture_ground_truth(
             "database": identity,
             "cases": cases,
         }
+        if diagnostic_report is not None:
+            output["cardinality_diagnostics"] = diagnostic_report
         output_dir.mkdir(parents=True, exist_ok=True)
         filename = f"semantic_ground_truth_{captured_timestamp.astimezone(timezone.utc):%Y%m%dT%H%M%SZ}.json"
         output_path = output_dir / filename

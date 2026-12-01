@@ -37,6 +37,7 @@ class FakeCursor:
         self.case_results = case_results or {}
         self.description = []
         self.executed = []
+        self.fetch_sizes = []
         self.closed = False
         self._current_rows = []
         self._identity_pending = False
@@ -97,6 +98,7 @@ class FakeCursor:
         return self._current_rows[0] if self._current_rows else None
 
     def fetchmany(self, size):
+        self.fetch_sizes.append(size)
         return self._current_rows[:size]
 
     def close(self):
@@ -119,6 +121,51 @@ class FakeConnection:
         self.closed = True
 
 
+class LargeCardinalityCursor(FakeCursor):
+    def __init__(self, case_results, counts):
+        super().__init__(case_results=case_results)
+        self.counts = counts
+
+    def execute(self, sql):
+        if "COUNT_BIG(*) AS CustomerCount" in sql:
+            self.description = [("CustomerCount",)]
+            self._current_rows = [(self.counts["customer_count"],)]
+            self.executed.append(sql)
+        elif "COUNT_BIG(DISTINCT soh.CustomerID)" in sql:
+            self.description = [("CustomersWithOrders",)]
+            self._current_rows = [(self.counts["customers_with_orders"],)]
+            self.executed.append(sql)
+        elif "CustomersWithZeroOrders" in sql:
+            self.description = [("CustomersWithZeroOrders",)]
+            self._current_rows = [(self.counts["customers_with_zero_orders"],)]
+            self.executed.append(sql)
+        elif "SalesOrderCount" in sql and "DistinctSalesOrderIDs" in sql:
+            self.description = [("SalesOrderCount",), ("DistinctSalesOrderIDs",)]
+            self._current_rows = [(
+                self.counts["sales_order_count"],
+                self.counts["distinct_sales_order_ids"],
+            )]
+            self.executed.append(sql)
+        elif "OrphanOrderCustomers" in sql:
+            self.description = [("OrphanOrderCustomers",)]
+            self._current_rows = [(self.counts["orphan_order_customers"],)]
+            self.executed.append(sql)
+        elif "SUM(soh.SubTotal)" in sql:
+            self.description = [("CustomerID",), ("TotalSales",)]
+            self._current_rows = self.case_results.get("AW2025-002", [])
+            self.executed.append(sql)
+        elif "SUM(soh.TotalDue)" in sql and "GROUP BY soh.CustomerID" in sql:
+            self.description = [("CustomerID",), ("TotalSales",)]
+            self._current_rows = self.case_results.get("AW2025-003", [])
+            self.executed.append(sql)
+        elif "COUNT(soh.SalesOrderID)" in sql and "Sales.Customer" in sql:
+            self.description = [("CustomerID",), ("SalesOrderCount",)]
+            self._current_rows = self.case_results.get("AW2025-005", [])
+            self.executed.append(sql)
+        else:
+            super().execute(sql)
+
+
 def run_capture(tmp_path, monkeypatch, cursor):
     monkeypatch.setenv("SQL_USERNAME", "SSA_ReadOnly")
     connection = FakeConnection(cursor)
@@ -139,7 +186,7 @@ def test_reference_cases_are_exact_and_select_only():
     assert set(capture.REFERENCE_CASES_BY_ID) == {
         "AW2025-001", "AW2025-004", "AW2025-007", "AW2025-008",
         "AW2025-006", "AW2025-009", "AW2025-010", "AW2025-011", "AW2025-012",
-        "AW2025-013", "AW2025-014",
+        "AW2025-013", "AW2025-014", "AW2025-002", "AW2025-003", "AW2025-005",
     }
     assert [capture.REFERENCE_CASES_BY_ID[case_id]["question"] for case_id in (
         "AW2025-004", "AW2025-012", "AW2025-007", "AW2025-008", "AW2025-001",
@@ -163,10 +210,328 @@ def test_reference_cases_are_exact_and_select_only():
         assert case["sql"].lstrip().upper().startswith("SELECT")
 
 
+def test_large_registry_matches_authoritative_questions_order_and_policies():
+    authoritative = json.loads(Path("evaluation/semantic_cases.json").read_text(encoding="utf-8"))
+    authoritative_by_id = {case["case_id"]: case for case in authoritative["cases"]}
+    assert [case["case_id"] for case in capture.REFERENCE_CASES[-3:]] == [
+        "AW2025-002", "AW2025-003", "AW2025-005"
+    ]
+    for case_id in ("AW2025-002", "AW2025-003", "AW2025-005"):
+        registered = capture.REFERENCE_CASES_BY_ID[case_id]
+        assert registered["question"] == authoritative_by_id[case_id]["question"]
+        expected_columns = (
+            ["CustomerID", "TotalSales"]
+            if case_id != "AW2025-005"
+            else ["CustomerID", "SalesOrderCount"]
+        )
+        assert registered["expected_columns"] == expected_columns
+        assert registered["order_sensitive"] is False
+        assert registered["numeric_tolerance"] is None
+        assert registered["forbidden_sql_invariants"] == []
+        assert "top:" not in " ".join(registered["required_sql_invariants"])
+    assert capture.REFERENCE_CASES_BY_ID["AW2025-002"]["sql"] == """SELECT soh.CustomerID, SUM(soh.SubTotal) AS TotalSales
+FROM Sales.SalesOrderHeader AS soh
+GROUP BY soh.CustomerID
+ORDER BY soh.CustomerID ASC;"""
+    assert capture.REFERENCE_CASES_BY_ID["AW2025-003"]["sql"] == """SELECT soh.CustomerID, SUM(soh.TotalDue) AS TotalSales
+FROM Sales.SalesOrderHeader AS soh
+GROUP BY soh.CustomerID
+ORDER BY soh.CustomerID ASC;"""
+    assert capture.REFERENCE_CASES_BY_ID["AW2025-005"]["sql"] == """SELECT c.CustomerID, COUNT(soh.SalesOrderID) AS SalesOrderCount
+FROM Sales.Customer AS c
+LEFT JOIN Sales.SalesOrderHeader AS soh
+    ON soh.CustomerID = c.CustomerID
+GROUP BY c.CustomerID
+ORDER BY c.CustomerID ASC;"""
+
+
 def test_default_capture_selects_only_the_two_pilot_cases():
     assert [case["case_id"] for case in capture.select_reference_cases()] == list(
         capture.PILOT_CASE_IDS
     )
+
+
+def test_large_cases_bind_diagnostics_once_and_reconcile_sets(tmp_path, monkeypatch):
+    cursor = LargeCardinalityCursor(
+        {
+            "AW2025-002": [(1, Decimal("10.0000")), (2, Decimal("20.0000"))],
+            "AW2025-003": [(1, Decimal("11.0000")), (2, Decimal("21.0000"))],
+            "AW2025-005": [(1, 2), (2, 1), (3, 0)],
+        },
+        {
+            "customer_count": 3,
+            "customers_with_orders": 2,
+            "customers_with_zero_orders": 1,
+            "sales_order_count": 3,
+            "distinct_sales_order_ids": 3,
+            "orphan_order_customers": 0,
+        },
+    )
+    monkeypatch.setenv("SQL_USERNAME", "SSA_ReadOnly")
+    connection = FakeConnection(cursor)
+    factory_calls = []
+
+    def connection_factory():
+        factory_calls.append(True)
+        return connection
+
+    path = capture.capture_ground_truth(
+        tmp_path,
+        connection_factory=connection_factory,
+        configuration_validator=lambda: configuration(),
+        case_ids=["AW2025-002", "AW2025-003", "AW2025-005"],
+    )
+    document = json.loads(path.read_text(encoding="utf-8"))
+    assert len(factory_calls) == 1
+    assert len(cursor.executed) == 1 + 5 + 3
+    assert sum("DB_NAME()" in sql for sql in cursor.executed) == 1
+    assert sum("COUNT_BIG" in sql or "OrphanOrderCustomers" in sql for sql in cursor.executed) == 5
+    assert cursor.fetch_sizes[-3:] == [20001, 20001, 20001]
+    assert document["cardinality_diagnostics"]["expected_reference_cardinalities"] == {
+        "AW2025-002": 2, "AW2025-003": 2, "AW2025-005": 3
+    }
+    assert document["cases"][0]["captured_result"]["effective_capture_limit"] == 20000
+    assert document["cases"][0]["captured_result"]["rows"][0][1] == {
+        "__type__": "decimal", "value": "10.0000"
+    }
+    assert cursor.closed is True
+    assert connection.rollback_called is True
+    assert connection.closed is True
+
+
+def _assert_large_capture_failure(tmp_path, cursor, case_ids, message, monkeypatch):
+    monkeypatch.setenv("SQL_USERNAME", "SSA_ReadOnly")
+    connection = FakeConnection(cursor)
+    with pytest.raises(capture.GroundTruthCaptureError, match=message):
+        capture.capture_ground_truth(
+            tmp_path,
+            connection_factory=lambda: connection,
+            configuration_validator=lambda: configuration(),
+            captured_at=datetime(2026, 12, 1, 12, 14, tzinfo=timezone.utc),
+            diagnosed_at=datetime(2026, 12, 1, 12, 13, tzinfo=timezone.utc),
+            case_ids=case_ids,
+        )
+    assert list(tmp_path.iterdir()) == []
+    assert cursor.closed is True
+    assert connection.rollback_called is True
+    assert connection.closed is True
+
+
+def _small_large_counts():
+    return {
+        "customer_count": 3,
+        "customers_with_orders": 2,
+        "customers_with_zero_orders": 1,
+        "sales_order_count": 3,
+        "distinct_sales_order_ids": 3,
+        "orphan_order_customers": 0,
+    }
+
+
+def test_large_capture_rejects_fresh_cardinality_vs_reference_mismatch(tmp_path, monkeypatch):
+    cursor = LargeCardinalityCursor(
+        {"AW2025-002": [(1, Decimal("10.0000"))]}, _small_large_counts()
+    )
+    _assert_large_capture_failure(tmp_path, cursor, ["AW2025-002"], "expected exactly 2", monkeypatch)
+
+
+def test_large_capture_rejects_duplicate_customer_ids(tmp_path, monkeypatch):
+    cursor = LargeCardinalityCursor(
+        {"AW2025-002": [(1, Decimal("10.0000")), (1, Decimal("20.0000"))]}, _small_large_counts()
+    )
+    _assert_large_capture_failure(tmp_path, cursor, ["AW2025-002"], "duplicate CustomerID", monkeypatch)
+
+
+def test_failed_diagnostics_prevent_all_reference_queries(tmp_path, monkeypatch):
+    counts = _small_large_counts()
+    counts["distinct_sales_order_ids"] = 2
+    cursor = LargeCardinalityCursor({}, counts)
+    _assert_large_capture_failure(tmp_path, cursor, ["AW2025-002"], "Fresh cardinality diagnostics failed", monkeypatch)
+    assert not any("SubTotal" in sql or "TotalDue" in sql for sql in cursor.executed)
+
+
+def test_aw2025_005_zero_order_population_mismatch_fails_closed(tmp_path, monkeypatch):
+    cursor = LargeCardinalityCursor(
+        {"AW2025-005": [(1, 2), (2, 1), (3, 1)]}, _small_large_counts()
+    )
+    _assert_large_capture_failure(tmp_path, cursor, ["AW2025-005"], "zero-order population", monkeypatch)
+
+
+def test_aw2025_005_aggregate_order_count_mismatch_fails_closed(tmp_path, monkeypatch):
+    cursor = LargeCardinalityCursor(
+        {"AW2025-005": [(1, 2), (2, 2), (3, 0)]}, _small_large_counts()
+    )
+    _assert_large_capture_failure(tmp_path, cursor, ["AW2025-005"], "order-count total", monkeypatch)
+
+
+def test_aw2025_002_and_003_customer_sets_must_match(tmp_path, monkeypatch):
+    cursor = LargeCardinalityCursor(
+        {
+            "AW2025-002": [(1, Decimal("10.0000")), (2, Decimal("20.0000"))],
+            "AW2025-003": [(1, Decimal("11.0000")), (9, Decimal("21.0000"))],
+        }, _small_large_counts()
+    )
+    _assert_large_capture_failure(tmp_path, cursor, ["AW2025-002", "AW2025-003"], "CustomerID sets differ", monkeypatch)
+
+
+def test_represented_customer_sets_must_match_aw2025_005_positive_ids(tmp_path, monkeypatch):
+    cursor = LargeCardinalityCursor(
+        {
+            "AW2025-002": [(1, Decimal("10.0000")), (2, Decimal("20.0000"))],
+            "AW2025-005": [(1, 2), (4, 1), (3, 0)],
+        }, _small_large_counts()
+    )
+    _assert_large_capture_failure(tmp_path, cursor, ["AW2025-002", "AW2025-005"], "positive-order", monkeypatch)
+
+
+def test_later_large_case_failure_writes_no_partial_artifact(tmp_path, monkeypatch):
+    cursor = LargeCardinalityCursor(
+        {
+            "AW2025-002": [(1, Decimal("10.0000")), (2, Decimal("20.0000"))],
+            "AW2025-003": [(1, Decimal("11.0000")), (1, Decimal("21.0000"))],
+        }, _small_large_counts()
+    )
+    _assert_large_capture_failure(tmp_path, cursor, ["AW2025-002", "AW2025-003"], "duplicate CustomerID", monkeypatch)
+
+
+def test_large_case_diagnostic_ceiling_rejects_before_reference_query(tmp_path, monkeypatch):
+    cursor = LargeCardinalityCursor(
+        {},
+        {
+            "customer_count": 20001,
+            "customers_with_orders": 20001,
+            "customers_with_zero_orders": 0,
+            "sales_order_count": 20001,
+            "distinct_sales_order_ids": 20001,
+            "orphan_order_customers": 0,
+        },
+    )
+    monkeypatch.setenv("SQL_USERNAME", "SSA_ReadOnly")
+    with pytest.raises(capture.GroundTruthCaptureError, match="20,000-row ceiling"):
+        capture.capture_ground_truth(
+            tmp_path,
+            connection_factory=lambda: FakeConnection(cursor),
+            configuration_validator=lambda: configuration(),
+            case_ids=["AW2025-002"],
+        )
+    assert not any("SubTotal" in sql for sql in cursor.executed)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_large_case_exact_20000_rows_is_accepted_when_diagnostics_agree(tmp_path, monkeypatch):
+    rows = [(index, Decimal("1.0000")) for index in range(20000)]
+    counts = {
+        "customer_count": 20000,
+        "customers_with_orders": 20000,
+        "customers_with_zero_orders": 0,
+        "sales_order_count": 20000,
+        "distinct_sales_order_ids": 20000,
+        "orphan_order_customers": 0,
+    }
+    cursor = LargeCardinalityCursor({"AW2025-002": rows}, counts)
+    monkeypatch.setenv("SQL_USERNAME", "SSA_ReadOnly")
+    path = capture.capture_ground_truth(
+        tmp_path,
+        connection_factory=lambda: FakeConnection(cursor),
+        configuration_validator=lambda: configuration(),
+        captured_at=datetime(2026, 12, 1, 12, 14, tzinfo=timezone.utc),
+        diagnosed_at=datetime(2026, 12, 1, 12, 13, tzinfo=timezone.utc),
+        case_ids=["AW2025-002"],
+    )
+    document = json.loads(path.read_text(encoding="utf-8"))
+    assert document["cases"][0]["captured_result"]["row_count"] == 20000
+    assert cursor.fetch_sizes[-1] == 20001
+
+
+def test_large_case_20001_rows_is_rejected_when_diagnostics_allow_20000(tmp_path, monkeypatch):
+    rows = [(index, Decimal("1.0000")) for index in range(20001)]
+    counts = {
+        "customer_count": 20000,
+        "customers_with_orders": 20000,
+        "customers_with_zero_orders": 0,
+        "sales_order_count": 20000,
+        "distinct_sales_order_ids": 20000,
+        "orphan_order_customers": 0,
+    }
+    cursor = LargeCardinalityCursor({"AW2025-002": rows}, counts)
+    monkeypatch.setenv("SQL_USERNAME", "SSA_ReadOnly")
+    with pytest.raises(capture.GroundTruthCaptureError, match="20,000 rows"):
+        capture.capture_ground_truth(
+            tmp_path,
+            connection_factory=lambda: FakeConnection(cursor),
+            configuration_validator=lambda: configuration(),
+            captured_at=datetime(2026, 12, 1, 12, 14, tzinfo=timezone.utc),
+            diagnosed_at=datetime(2026, 12, 1, 12, 13, tzinfo=timezone.utc),
+            case_ids=["AW2025-002"],
+        )
+    assert cursor.fetch_sizes[-1] == 20001
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_small_only_capture_does_not_run_cardinality_diagnostics(tmp_path, monkeypatch):
+    cursor = FakeCursor(result_rows=[[(1, "Widget", Decimal("12.3400"))], [(7, 11)]])
+    monkeypatch.setenv("SQL_USERNAME", "SSA_ReadOnly")
+    run_capture(tmp_path, monkeypatch, cursor)
+    assert not any("COUNT_BIG" in sql for sql in cursor.executed)
+    assert cursor.fetch_sizes == [1001, 1001]
+
+
+class PyodbcStyleRow:
+    def __init__(self, values):
+        self.values = values
+
+    def __len__(self):
+        return len(self.values)
+
+    def __getitem__(self, index):
+        return self.values[index]
+
+
+class BrokenPositionalRow:
+    def __len__(self):
+        return 2
+
+    def __getitem__(self, index):
+        raise IndexError("synthetic positional access failure")
+
+
+def test_large_validation_accepts_pyodbc_style_sequence_rows():
+    observation = capture._validate_large_rows(
+        "AW2025-002",
+        [PyodbcStyleRow((7, Decimal("1.0000")))],
+        1,
+    )
+    assert observation["customer_ids"] == {7}
+
+
+@pytest.mark.parametrize("row", [object(), PyodbcStyleRow((1,)), PyodbcStyleRow((1, 2, 3))])
+def test_large_validation_normalizes_malformed_positional_rows(row):
+    with pytest.raises(capture.GroundTruthCaptureError, match="malformed"):
+        capture._validate_large_rows("AW2025-005", [row], 1)
+
+
+@pytest.mark.parametrize("row", [BrokenPositionalRow()])
+def test_large_validation_normalizes_two_column_positional_access_failure(row):
+    with pytest.raises(capture.GroundTruthCaptureError, match="malformed"):
+        capture._validate_large_rows("AW2025-005", [row], 1)
+
+
+@pytest.mark.parametrize("customer_id", [None, True, 1.0, "1"])
+def test_large_validation_rejects_invalid_customer_ids(customer_id):
+    with pytest.raises(capture.GroundTruthCaptureError, match="CustomerID"):
+        capture._validate_large_rows("AW2025-005", [(customer_id, 0)], 1)
+
+
+@pytest.mark.parametrize("value", [None, Decimal("1.00"), Decimal("NaN"), Decimal("Infinity"), 1.0])
+def test_large_validation_rejects_invalid_monetary_values(value):
+    with pytest.raises(capture.GroundTruthCaptureError, match="monetary"):
+        capture._validate_large_rows("AW2025-002", [(1, value)], 1)
+
+
+@pytest.mark.parametrize("value", [True, -1, 1.0, None])
+def test_large_validation_rejects_invalid_order_counts(value):
+    with pytest.raises(capture.GroundTruthCaptureError, match="order count"):
+        capture._validate_large_rows("AW2025-005", [(1, value)], 1)
 
 
 def test_explicit_case_selection_is_deterministic_and_rejects_bad_ids():

@@ -198,6 +198,30 @@ def _build_report(
     return report
 
 
+def diagnose_cardinality_on_cursor(
+    cursor: Any,
+    configuration: SQLConfiguration,
+    *,
+    diagnosed_at: datetime | None = None,
+) -> dict[str, Any]:
+    """Run fixed diagnostics on a caller-owned connection cursor."""
+
+    _validate_configuration(configuration)
+    identity = _validate_identity(cursor, configuration)
+    counts: dict[str, int] = {}
+    for diagnostic in DIAGNOSTICS:
+        values = _count_values(cursor, diagnostic)
+        counts.update(dict(zip(diagnostic["fields"], values)))
+    report = _build_report(
+        identity,
+        counts,
+        diagnosed_at or datetime.now(timezone.utc),
+    )
+    if report["failed_checks"]:
+        raise CardinalityConsistencyError(report)
+    return report
+
+
 def diagnose_cardinality(
     *,
     connection_factory: Callable[[], Any] = get_connection,
@@ -215,18 +239,9 @@ def diagnose_cardinality(
     try:
         connection = connection_factory()
         cursor = connection.cursor()
-        identity = _validate_identity(cursor, configuration)
-        counts: dict[str, int] = {}
-        for diagnostic in DIAGNOSTICS:
-            values = _count_values(cursor, diagnostic)
-            counts.update(dict(zip(diagnostic["fields"], values)))
-        report = _build_report(
-            identity,
-            counts,
-            diagnosed_at or datetime.now(timezone.utc),
+        report = diagnose_cardinality_on_cursor(
+            cursor, configuration, diagnosed_at=diagnosed_at
         )
-        if report["failed_checks"]:
-            primary_error = CardinalityConsistencyError(report)
     except CardinalityDiagnosticError as exc:
         primary_error = exc
     except Exception as exc:

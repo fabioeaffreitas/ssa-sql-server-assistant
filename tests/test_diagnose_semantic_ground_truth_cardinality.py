@@ -164,6 +164,32 @@ def test_pyodbc_style_sequence_row_is_accepted():
     assert report["customer_count"] == 4
 
 
+def test_diagnose_cardinality_on_cursor_reuses_caller_owned_resources():
+    cursor = make_cursor()
+    report = diagnostic.diagnose_cardinality_on_cursor(
+        cursor,
+        configuration(),
+        diagnosed_at=datetime(2026, 12, 1, tzinfo=timezone.utc),
+    )
+    assert report["failed_checks"] == []
+    assert len(cursor.executed) == 6  # identity plus the five fixed diagnostics
+    assert cursor.closed is False
+
+
+def test_diagnose_cardinality_on_cursor_rejects_failed_consistency_without_cleanup():
+    cursor = make_cursor({
+        "customer_count": 4,
+        "customers_with_orders": 3,
+        "customers_with_zero_orders": 1,
+        "sales_order_count": 7,
+        "distinct_sales_order_ids": 6,
+        "orphan_order_customers": 0,
+    })
+    with pytest.raises(diagnostic.CardinalityConsistencyError):
+        diagnostic.diagnose_cardinality_on_cursor(cursor, configuration())
+    assert cursor.closed is False
+
+
 def test_successful_output_derives_counts_and_limit_flags():
     cursor = make_cursor()
     report, connection = run_with(cursor)
