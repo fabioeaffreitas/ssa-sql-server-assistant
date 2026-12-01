@@ -114,13 +114,16 @@ def test_no_secrets_connection_strings_or_generated_sql_are_present():
     assert not any(pattern in raw for pattern in forbidden_patterns)
 
 
-def test_dataset_contains_exactly_the_eleven_approved_verified_cases():
+def test_dataset_contains_exactly_the_fourteen_approved_verified_cases():
     cases = load_dataset()["cases"]
 
     verified_ids = [case["case_id"] for case in cases if case["review_status"] == "verified"]
     assert verified_ids == [
         "AW2025-001",
+        "AW2025-002",
+        "AW2025-003",
         "AW2025-004",
+        "AW2025-005",
         "AW2025-006",
         "AW2025-007",
         "AW2025-008",
@@ -133,16 +136,64 @@ def test_dataset_contains_exactly_the_eleven_approved_verified_cases():
     ]
     assert len(cases) == 14
     assert len(set(case["case_id"] for case in cases)) == 14
-    assert len(verified_ids) == 11
+    assert len(verified_ids) == 14
     review_ids = [case["case_id"] for case in cases if case["review_status"] == "review_required"]
-    assert review_ids == ["AW2025-002", "AW2025-003", "AW2025-005"]
-    assert sum(case["review_status"] == "review_required" for case in cases) == 3
+    assert review_ids == []
+    assert sum(case["review_status"] == "review_required" for case in cases) == 0
     assert sum(case["review_status"] == "excluded" for case in cases) == 0
-    assert all(
-        case["review_status"] == "review_required"
-        for case in cases
-        if case["case_id"] not in set(verified_ids)
+    assert all(case["review_status"] == "verified" for case in cases)
+
+
+def test_promoted_large_cases_have_exact_reviewed_expectations():
+    cases = {case["case_id"]: case for case in load_dataset()["cases"]}
+    expected = {
+        "AW2025-002": {
+            "columns": ["CustomerID", "TotalSales"],
+            "invariants": ["table:Sales.SalesOrderHeader", "aggregate:SUM"],
+            "rows": 19119,
+        },
+        "AW2025-003": {
+            "columns": ["CustomerID", "TotalSales"],
+            "invariants": ["table:Sales.SalesOrderHeader", "aggregate:SUM"],
+            "rows": 19119,
+        },
+        "AW2025-005": {
+            "columns": ["CustomerID", "SalesOrderCount"],
+            "invariants": ["table:Sales.Customer", "table:Sales.SalesOrderHeader", "aggregate:COUNT"],
+            "rows": 19820,
+        },
+    }
+    for case_id, policy in expected.items():
+        case = cases[case_id]
+        assert case["review_status"] == "verified"
+        assert case["expected_columns"] == policy["columns"]
+        assert case["required_sql_invariants"] == policy["invariants"]
+        assert case["forbidden_sql_invariants"] == []
+        assert case["expected_row_count"] == policy["rows"]
+        assert len(case["expected_rows"]) == policy["rows"]
+        assert case["order_sensitive"] is False
+        assert case["numeric_tolerance"] is None
+        customer_ids = [row[0] for row in case["expected_rows"]]
+        assert all(type(customer_id) is int for customer_id in customer_ids)
+        assert len(customer_ids) == len(set(customer_ids))
+    subtotal = sum(
+        Decimal(row[1]["value"])
+        for row in cases["AW2025-002"]["expected_rows"]
     )
+    total_due = sum(
+        Decimal(row[1]["value"])
+        for row in cases["AW2025-003"]["expected_rows"]
+    )
+    order_counts = cases["AW2025-005"]["expected_rows"]
+    assert subtotal == Decimal("109846381.4039")
+    assert total_due == Decimal("123216786.1159")
+    assert total_due - subtotal == Decimal("13370404.7120")
+    assert all(type(row[1]) is int and row[1] >= 0 for row in order_counts)
+    assert sum(row[1] for row in order_counts) == 31465
+    assert sum(row[1] == 0 for row in order_counts) == 701
+    positive_ids = {row[0] for row in order_counts if row[1] > 0}
+    assert positive_ids == {row[0] for row in cases["AW2025-002"]["expected_rows"]}
+    assert sum(len(case.get("expected_rows") or []) for case in cases.values()) == 58469
 
 
 def test_first_batch_expectations_are_exact_and_order_insensitive():

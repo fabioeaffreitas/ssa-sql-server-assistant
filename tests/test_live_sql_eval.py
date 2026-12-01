@@ -148,8 +148,37 @@ def test_dataset_identity_version_duplicates_and_question_mismatch_are_rejected(
         evaluator.load_semantic_dataset(mismatch_path)
 
 
-def test_verified_cases_are_evaluated_and_remaining_cases_are_not_evaluated():
+def test_authoritative_dataset_contains_all_verified_cases():
     cases = evaluator.load_semantic_dataset()
+
+    assert len(cases) == 14
+    assert {case["review_status"] for case in cases} == {"verified"}
+
+
+def test_verified_cases_are_evaluated_and_remaining_cases_are_not_evaluated():
+    verified_case_ids = [
+        "AW2025-001",
+        "AW2025-004",
+        "AW2025-006",
+        "AW2025-007",
+        "AW2025-008",
+        "AW2025-009",
+        "AW2025-010",
+        "AW2025-011",
+        "AW2025-012",
+        "AW2025-013",
+        "AW2025-014",
+    ]
+    review_required_case_ids = ["AW2025-002", "AW2025-003", "AW2025-005"]
+    cases = tuple(
+        dataset_case(
+            case_id=case_id,
+            question=f"Question for {case_id}",
+            review_status="verified" if case_id in verified_case_ids else "review_required",
+            expected_rows=[[0]] if case_id in verified_case_ids else [[1]],
+        )
+        for case_id in [*verified_case_ids, *review_required_case_ids]
+    )
     rows = [evaluator.evaluate_response(case["question"], response(), cases) for case in cases]
 
     assert len(rows) == 14

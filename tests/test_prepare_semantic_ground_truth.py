@@ -72,6 +72,9 @@ def write_dataset(path):
 def write_pre_promotion_dataset(path):
     data = json.loads(DATASET_PATH.read_text(encoding="utf-8"))
     prior_notes = {
+        "AW2025-002": "The sales measure, customer identity, and expected values require business review.",
+        "AW2025-003": "The sales measure, customer identity, and expected values require business review.",
+        "AW2025-005": "Customer inclusion, zero-order handling, and expected values require business review.",
         "AW2025-001": "The sales measure, customer identity, and expected values require business review.",
         "AW2025-007": "The sales measure, territory inclusion rules, and expected values require business review.",
         "AW2025-008": "The date column, year extraction semantics, and expected values require review.",
@@ -96,6 +99,22 @@ def write_pre_promotion_dataset(path):
                 "numeric_tolerance": None,
             })
     write_json(path, data)
+
+
+def test_pre_promotion_fixture_explicitly_reopens_large_cases(tmp_path):
+    path = tmp_path / "pre_promotion.json"
+    write_pre_promotion_dataset(path)
+    fixture = json.loads(path.read_text(encoding="utf-8"))
+    statuses = {
+        case["case_id"]: case["review_status"]
+        for case in fixture["cases"]
+        if case["case_id"] in {"AW2025-002", "AW2025-003", "AW2025-005"}
+    }
+    assert statuses == {
+        "AW2025-002": "review_required",
+        "AW2025-003": "review_required",
+        "AW2025-005": "review_required",
+    }
 
 
 def make_proposal(tmp_path):

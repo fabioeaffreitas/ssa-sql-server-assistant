@@ -55,7 +55,7 @@ def result_for(case, max_rows=200, truncated=False):
     )
 
 
-def test_exactly_eleven_cases_are_verified_and_other_cases_remain_review_required():
+def test_all_fourteen_cases_are_verified_and_none_remain_review_required():
     dataset, cases = load_cases()
 
     assert dataset["schema_version"] == 1
@@ -66,7 +66,10 @@ def test_exactly_eleven_cases_are_verified_and_other_cases_remain_review_require
     }
     assert verified_ids == {
         "AW2025-001",
+        "AW2025-002",
+        "AW2025-003",
         "AW2025-004",
+        "AW2025-005",
         "AW2025-006",
         "AW2025-007",
         "AW2025-008",
@@ -77,18 +80,14 @@ def test_exactly_eleven_cases_are_verified_and_other_cases_remain_review_require
         "AW2025-014",
         "AW2025-013",
     }
-    assert len(verified_ids) == 11
+    assert len(verified_ids) == 14
     assert [
         case_id for case_id, case in cases.items()
         if case["review_status"] == "review_required"
-    ] == ["AW2025-002", "AW2025-003", "AW2025-005"]
-    assert sum(case["review_status"] == "review_required" for case in cases.values()) == 3
+    ] == []
+    assert sum(case["review_status"] == "review_required" for case in cases.values()) == 0
     assert sum(case["review_status"] == "excluded" for case in cases.values()) == 0
-    assert all(
-        case["review_status"] == "review_required"
-        for case_id, case in cases.items()
-        if case_id not in verified_ids
-    )
+    assert all(case["review_status"] == "verified" for case in cases.values())
 
 
 def test_verified_case_ids_and_questions_are_stable():
